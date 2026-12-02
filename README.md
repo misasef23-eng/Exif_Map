@@ -6,6 +6,8 @@
 
 ![Chi tiết EXIF metadata và vị trí trên bản đồ vệ tinh](assets/demo_exif_detail.jpg)
 
+vì lí do nhạy cảm nên mình đã không commit file index.html từ nhiều bản cập nhật gần đây, về cơ bản phần mềm vẫn có thể sử dụng bình thường nhờ file index cũ, mn có thể lấy file cũ để dùng nhé ạ 
+
 ## Tính năng chính
 
 * **Bản đồ tràn viền kiểu Apple Photos:** Hiển thị ảnh dưới dạng ghim vuông bo góc viền trắng có mũi nhọn; các ảnh gần nhau tự động gom cụm kèm bộ đếm số lượng ảnh và tách cụm mượt mà khi phóng to.
