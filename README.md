@@ -6,7 +6,7 @@
 
 ![Chi tiết EXIF metadata và vị trí trên bản đồ vệ tinh](assets/demo_exif_detail.jpg)
 
-vì lí do nhạy cảm nên mình đã không commit file index.html từ nhiều bản cập nhật gần đây, về cơ bản phần mềm vẫn có thể sử dụng bình thường nhờ file index cũ, mn có thể lấy file cũ để dùng nhé ạ 
+Vì lí do nhạy cảm nên mình đã không commit file index.html từ nhiều bản cập nhật gần đây, về cơ bản phần mềm vẫn có thể sử dụng bình thường nhờ file index cũ, mn có thể lấy file cũ để dùng nhé ạ 
 
 ## Tính năng chính
 
