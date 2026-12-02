@@ -14,6 +14,12 @@
 * **Quản lý file ảnh chỉ đọc (Read-only):** Ngăn kéo kính mờ thu gọn được ở cạnh trái hỗ trợ xem dạng lưới/danh sách, lọc theo trạng thái GPS (`Tất cả`, `Có GPS`, `Không GPS`, `Đã chọn`, `Có chữ OCR`), lọc theo mẫu máy ảnh và sắp xếp theo thời gian chụp. Không bao giờ sửa đổi, di chuyển hay xóa tệp ảnh gốc.
 * **Kéo thả trực tiếp:** Kéo thả từng ảnh hoặc cả thư mục (bao gồm thư mục con) vào ngăn kéo hoặc thả thẳng lên bất kỳ vị trí nào trên bản đồ.
 * **Đa định dạng ảnh:** Hỗ trợ JPEG, TIFF, HEIC/HEIF, PNG, WebP, AVIF thông qua [`kamadak-exif`](https://docs.rs/kamadak-exif).
+* **Nhập / Sửa EXIF xuất bản sao mới ([`little_exif`](https://crates.io/crates/little_exif)):** Chỉnh sửa tọa độ GPS (nhập tay hoặc **chấm trực tiếp trên bản đồ**), độ cao, ngày giờ chụp (`DateTimeOriginal`), hãng và mẫu máy (`Make`, `Model`) rồi lưu thành bản sao mới trong thư mục `exif_map_edited/` — giữ nguyên 100% ảnh gốc.
+* **Xóa sạch EXIF (1 ảnh & hàng loạt) xuất bản sao sạch:** Xuất bản sao vào `exif_map_clean/` theo 3 lớp an toàn (giữ nguyên 100% ảnh gốc):
+  1. **Tự động ưu tiên `exiftool -all=`** (nếu máy có cài [`exiftool`](https://exiftool.org/)) để xóa triệt để EXIF/XMP/IPTC/MakerNote trên mọi định dạng.
+  2. **Bộ cắt lossless thuần Rust/JS** cho **JPEG** (`APP1`/`APP12`/`APP13`/`COM`), **PNG** (`eXIf`/`tEXt`/`iTXt`/`zTXt`/`tIME`) và **WebP** (chunk RIFF `EXIF`/`XMP ` + xóa cờ `VP8X`) — không nén lại pixel.
+  3. **Chế độ Xóa tuyệt đối (Re-encode)** tích hợp sẵn ngay trên giao diện: vẽ lại pixel thuần (chấp nhận nén nhẹ) để đảm bảo sạch 100% không còn bất kỳ byte metadata ẩn nào cho ảnh nhạy cảm.
+* **Đặt tên tệp tùy chỉnh, Copy ảnh kèm EXIF & Che mờ Pixel (Mosaic):** Đặt tên tệp tùy ý trước khi tải/lưu bản sao, sao chép tệp ảnh giữ nguyên 100% EXIF vào clipboard hệ điều hành (macOS/Windows/Linux) và vẽ hiệu ứng che mờ ô vuông (cọ tự do hoặc khung chữ nhật, chỉnh kích thước ô pixel, hoàn tác, tùy chọn giữ/xóa EXIF).
 * **Xuất chuẩn GeoJSON (RFC 7946):** Xem trước mã JSON, sao chép nhanh hoặc tải tệp `exif_map.geojson` theo đúng thứ tự tọa độ `[kinh_độ, vĩ_độ]` (kèm `độ_cao` và `ocr_text` nếu có).
 
 ## Yêu cầu hệ thống
@@ -36,9 +42,10 @@ Exif_Map/
 │   └── demo_exif_detail.jpg  # Ảnh demo thực tế xem chi tiết EXIF trên nền vệ tinh
 ├── src/
 │   ├── main.rs       # Máy chủ cục bộ Axum (chỉ đọc), API OCR nền + chế độ CLI
-│   └── ocr.rs        # Module OCR gốc hệ điều hành (macOS/Windows/Linux) + JSON cache
-└── ex/
-    └── I love Ngan Anh
+│   ├── ocr.rs        # Module OCR gốc hệ điều hành (macOS/Windows/Linux) + JSON cache
+│   └── writer.rs     # Module ghi/xóa EXIF (exiftool + lossless JPEG/PNG/WebP + little_exif) & copy clipboard
+└── web/
+    └── index.html    # Giao diện Web UI (nhúng trực tiếp vào binary bằng include_str!)
 ```
 
 ## Cài đặt & Cách chạy
@@ -88,6 +95,12 @@ cargo test
 | `GET` | `/api/search?q=...` | Tìm kiếm ảnh theo tên, máy ảnh hoặc chữ OCR (hỗ trợ tiếng Việt không dấu). |
 | `GET` | `/api/photos` | Trả về danh sách ảnh trong phiên hiện tại. |
 | `GET` | `/api/photo/{id}` | Trả về nội dung tệp ảnh theo `id` đã lập chỉ mục (chặn truy cập đường dẫn tùy ý). |
+| `POST` | `/api/photo/{id}/metadata` | Ghi EXIF mới (GPS, độ cao, timeline, Make/Model, tùy chọn `outputName`) bằng `little_exif` vào bản sao mới trong `exif_map_edited/` (không sửa file gốc). |
+| `POST` | `/api/photo/{id}/strip?filename=...` | Xóa sạch EXIF của 1 ảnh (ưu tiên `exiftool -all=`, fallback lossless JPEG/PNG/WebP hoặc `little_exif` kèm cảnh báo) và lưu bản sao vào `exif_map_clean/`. |
+| `POST` | `/api/photos/strip-batch` | Nhận JSON `{ "ids": [...] }`, xóa sạch EXIF hàng loạt vào `exif_map_clean/` và trả về số lượng cảnh báo nếu có. |
+| `GET` | `/api/photo/{id}/download?filename=...` | Tải tệp ảnh về máy (hỗ trợ đặt tên tệp tùy chỉnh qua tham số `filename`). |
+| `POST` | `/api/photo/{id}/copy-clipboard` | Sao chép trực tiếp tệp ảnh (giữ nguyên 100% EXIF/GPS) vào clipboard hệ điều hành để dán nhanh bằng `Cmd+V` / `Ctrl+V`. |
+| `POST` | `/api/clipboard/copy-file?filename=...` | Nhận bytes ảnh nguyên bản từ trình duyệt và sao chép tệp vào clipboard hệ điều hành giữ nguyên 100% metadata. |
 | `GET` | `/api/geojson` | Xuất toàn bộ ảnh có GPS trong phiên dưới dạng GeoJSON `FeatureCollection`. |
 
 ## Ví dụ đầu ra GeoJSON
@@ -121,3 +134,4 @@ cargo test
 * **An toàn dữ liệu:** Ứng dụng không bao giờ sửa hay xóa ảnh gốc; chỉ tạo một tệp cache nhỏ `.exif_map_ocr_cache.json` trong thư mục chạy chương trình để tăng tốc các lần tìm kiếm sau.
 * **Ảnh bị mất EXIF:** Các ảnh gửi qua Zalo, Messenger, Facebook thường bị xóa EXIF nên sẽ hiển thị ở mục **Không GPS**, nhưng vẫn được quét OCR và tìm kiếm chữ bình thường.
 * **Thứ tự tọa độ:** Chuẩn GeoJSON (RFC 7946) luôn đặt `[longitude, latitude]` (kinh độ trước, vĩ độ sau).
+* **Cảnh báo quyền riêng tư với HEIC, TIFF, AVIF:** Nếu máy chưa cài `exiftool`, ứng dụng sẽ fallback sang `little_exif` cho các định dạng HEIC/HEIF, TIFF và AVIF — cách này có thể chưa xóa sạch hoàn toàn các trường nằm ngoài khối EXIF chuẩn như **XMP, IPTC hoặc MakerNote** (ứng dụng sẽ hiện cảnh báo màu vàng khi gặp trường hợp này). Với ảnh nhạy cảm, hãy **bật tùy chọn "Xóa tuyệt đối (Re-encode)"** ngay trên giao diện, hoặc cài sẵn `exiftool` (`brew install exiftool` trên macOS, `winget install OliverBetz.ExifTool` trên Windows, `sudo apt install libimage-exiftool-perl` trên Linux) để hệ thống tự động gọi `exiftool -all=` và kiểm tra lại trước khi chia sẻ.

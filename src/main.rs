@@ -3,9 +3,10 @@ mod writer;
 
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
-    http::{header, StatusCode},
-    response::{Html, IntoResponse},
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State},
+    http::{header, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -14,6 +15,7 @@ use ocr::{normalize_vi, OcrCache};
 use writer::{copy_file_to_clipboard, strip_metadata_copy, write_metadata_copy, MetadataPatch};
 use serde::{Deserialize, Serialize};
 use std::env;
+use std::fmt::Write as FmtWrite;
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -23,6 +25,7 @@ use std::sync::{Arc, RwLock};
 use walkdir::WalkDir;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
+const TOKEN_PLACEHOLDER: &str = "__EXIF_MAP_TOKEN__";
 const OCR_CACHE_FILE: &str = ".exif_map_ocr_cache.json";
 static COPY_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -30,10 +33,27 @@ const SUPPORTED_EXTS: &[&str] = &[
     "jpg", "jpeg", "tif", "tiff", "heic", "heif", "png", "webp", "avif",
 ];
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
+struct SecurityConfig {
+    port: u16,
+    token: String,
+}
+
+#[derive(Clone)]
 struct AppState {
     photos: Arc<RwLock<Vec<IndexedPhoto>>>,
     ocr_progress: Arc<RwLock<OcrProgress>>,
+    security: SecurityConfig,
+}
+
+impl AppState {
+    fn new(port: u16, token: String) -> Self {
+        Self {
+            photos: Arc::new(RwLock::new(Vec::new())),
+            ocr_progress: Arc::new(RwLock::new(OcrProgress::default())),
+            security: SecurityConfig { port, token },
+        }
+    }
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -129,6 +149,169 @@ struct Properties {
     ocr_text: Option<String>,
 }
 
+/// Sinh token ngẫu nhiên 256-bit (64 ký tự hex) từ nguồn CSPRNG của hệ điều hành.
+fn generate_random_token() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes)
+        .expect("Không thể sinh token bảo mật ngẫu nhiên từ hệ điều hành");
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// So sánh 2 chuỗi byte theo thời gian hằng (constant-time) để chống timing attack.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff: u8 = if a.len() != b.len() { 1 } else { 0 };
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ba = if i < a.len() { a[i] } else { 0 };
+        let bb = if i < b.len() { b[i] } else { 0 };
+        diff |= ba ^ bb;
+    }
+    diff == 0
+}
+
+/// Gắn header chống đoán MIME và chống lưu cache cho mọi phản hồi của `/api/*`.
+fn apply_api_security_headers(mut resp: Response) -> Response {
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
+/// Middleware bảo vệ toàn bộ route `/api/*`:
+/// a) Kiểm tra Host (chống DNS rebinding).
+/// b) Kiểm tra Origin & Sec-Fetch-Site: cross-site (chống CSRF).
+/// c) Kiểm tra X-Exif-Map-Token constant-time cho POST/PUT/DELETE/PATCH.
+/// d) Gắn X-Content-Type-Options: nosniff và Cache-Control: no-store.
+async fn api_security_middleware(
+    State(sec): State<SecurityConfig>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let expected_ip = format!("127.0.0.1:{}", sec.port);
+    let expected_lh = format!("localhost:{}", sec.port);
+    let host_ok = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| {
+            let lower = h.trim().to_ascii_lowercase();
+            lower == expected_ip || lower == expected_lh
+        })
+        .unwrap_or(false);
+
+    if !host_ok {
+        return apply_api_security_headers(
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Host không hợp lệ (đã chặn DNS rebinding)." })),
+            )
+                .into_response(),
+        );
+    }
+
+    let allowed_origin_ip = format!("http://127.0.0.1:{}", sec.port);
+    let allowed_origin_lh = format!("http://localhost:{}", sec.port);
+    if let Some(origin_val) = req.headers().get(header::ORIGIN) {
+        let origin_ok = origin_val
+            .to_str()
+            .ok()
+            .map(|o| {
+                let lower = o.trim().to_ascii_lowercase();
+                lower == allowed_origin_ip || lower == allowed_origin_lh
+            })
+            .unwrap_or(false);
+        if !origin_ok {
+            return apply_api_security_headers(
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Origin không được phép gọi API cục bộ." })),
+                )
+                    .into_response(),
+            );
+        }
+    }
+
+    if let Some(sfs) = req.headers().get("sec-fetch-site") {
+        if sfs
+            .to_str()
+            .ok()
+            .map(|s| s.trim().eq_ignore_ascii_case("cross-site"))
+            .unwrap_or(false)
+        {
+            return apply_api_security_headers(
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Chặn yêu cầu cross-site (Sec-Fetch-Site)." })),
+                )
+                    .into_response(),
+            );
+        }
+    }
+
+    if matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+    ) {
+        let provided = req
+            .headers()
+            .get("x-exif-map-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !constant_time_eq(provided.as_bytes(), sec.token.as_bytes()) {
+            return apply_api_security_headers(
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": "Thiếu hoặc sai token bảo mật X-Exif-Map-Token." })),
+                )
+                    .into_response(),
+            );
+        }
+    }
+
+    let resp = next.run(req).await;
+    apply_api_security_headers(resp)
+}
+
+fn build_router(state: AppState) -> Router {
+    let sec = state.security.clone();
+    let api_routes = Router::new()
+        .route("/api/scan", post(api_scan_folder))
+        .route("/api/photos", get(api_list_photos))
+        .route("/api/photo/{id}", get(api_serve_photo))
+        .route("/api/photo/{id}/metadata", post(api_write_metadata_copy))
+        .route("/api/photo/{id}/strip", post(api_strip_metadata_copy))
+        .route("/api/photos/strip-batch", post(api_strip_metadata_batch))
+        .route("/api/photo/{id}/download", get(api_download_photo))
+        .route(
+            "/api/photo/{id}/copy-clipboard",
+            post(api_copy_photo_to_clipboard),
+        )
+        .route(
+            "/api/clipboard/copy-file",
+            post(api_copy_uploaded_to_clipboard).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/api/ocr/start", post(api_start_ocr))
+        .route("/api/ocr/status", get(api_ocr_status))
+        .route("/api/search", get(api_search_photos))
+        .route("/api/geojson", get(api_geojson))
+        .route_layer(middleware::from_fn_with_state(sec, api_security_middleware));
+
+    Router::new()
+        .route("/", get(serve_index))
+        .merge(api_routes)
+        .with_state(state)
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = env::args().collect();
@@ -149,26 +332,9 @@ async fn main() {
 
     let port: u16 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3030);
 
-    let state = AppState::default();
-    let app = Router::new()
-        .route("/", get(serve_index))
-        .route("/api/scan", post(api_scan_folder))
-        .route("/api/photos", get(api_list_photos))
-        .route("/api/photo/{id}", get(api_serve_photo))
-        .route("/api/photo/{id}/metadata", post(api_write_metadata_copy))
-        .route("/api/photo/{id}/strip", post(api_strip_metadata_copy))
-        .route("/api/photos/strip-batch", post(api_strip_metadata_batch))
-        .route("/api/photo/{id}/download", get(api_download_photo))
-        .route("/api/photo/{id}/copy-clipboard", post(api_copy_photo_to_clipboard))
-        .route(
-            "/api/clipboard/copy-file",
-            post(api_copy_uploaded_to_clipboard).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
-        )
-        .route("/api/ocr/start", post(api_start_ocr))
-        .route("/api/ocr/status", get(api_ocr_status))
-        .route("/api/search", get(api_search_photos))
-        .route("/api/geojson", get(api_geojson))
-        .with_state(state);
+    let token = generate_random_token();
+    let state = AppState::new(port, token);
+    let app = build_router(state);
 
     let addr = format!("127.0.0.1:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -184,25 +350,51 @@ async fn main() {
         .expect("Lỗi chạy axum server");
 }
 
-async fn serve_index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+async fn serve_index(State(state): State<AppState>) -> impl IntoResponse {
+    let rendered = INDEX_HTML.replace(TOKEN_PLACEHOLDER, &state.security.token);
+    (
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Html(rendered),
+    )
 }
 
 async fn api_scan_folder(
     State(state): State<AppState>,
     Json(payload): Json<ScanRequest>,
 ) -> impl IntoResponse {
-    let input = PathBuf::from(payload.folder.trim());
-    if !input.exists() {
+    let raw = payload.folder.trim();
+    if raw.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "Không tìm thấy đường dẫn thư mục." })),
+            Json(serde_json::json!({ "error": "Đường dẫn thư mục không được để trống." })),
+        )
+            .into_response();
+    }
+
+    let canonical = match fs::canonicalize(raw) {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Không tìm thấy đường dẫn thư mục hoặc tệp ảnh." })),
+            )
+                .into_response();
+        }
+    };
+
+    if !canonical.is_dir() && !(canonical.is_file() && is_supported_image(&canonical)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Đường dẫn phải là thư mục hoặc tệp ảnh hợp lệ." })),
         )
             .into_response();
     }
 
     let cache = OcrCache::load(Path::new(OCR_CACHE_FILE));
-    let paths = collect_image_paths(&input);
+    let paths = collect_image_paths(&canonical);
     let mut indexed = Vec::with_capacity(paths.len());
 
     for (idx, path) in paths.into_iter().enumerate() {
@@ -481,6 +673,22 @@ struct StripBatchRequest {
     ids: Vec<String>,
 }
 
+#[derive(Deserialize)]
+struct FilenameQueryParams {
+    filename: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StripSingleResponse {
+    saved_path: String,
+    download_url: String,
+    photo: PhotoRecord,
+    method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StripBatchItem {
@@ -488,6 +696,9 @@ struct StripBatchItem {
     saved_path: String,
     download_url: String,
     photo: PhotoRecord,
+    method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -502,6 +713,7 @@ struct StripBatchError {
 struct StripBatchResponse {
     count: usize,
     failed: usize,
+    warnings: usize,
     items: Vec<StripBatchItem>,
     errors: Vec<StripBatchError>,
 }
@@ -518,7 +730,7 @@ fn next_unique_id(prefix: &str) -> String {
 async fn api_strip_metadata_copy(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    Query(params): Query<ClipboardCopyParams>,
+    Query(params): Query<FilenameQueryParams>,
 ) -> impl IntoResponse {
     let src_path = state
         .photos
@@ -534,8 +746,8 @@ async fn api_strip_metadata_copy(
             .into_response();
     };
 
-    let dst_path = match strip_metadata_copy(&src_path, params.filename.as_deref()) {
-        Ok(p) => p,
+    let result = match strip_metadata_copy(&src_path, params.filename.as_deref()) {
+        Ok(r) => r,
         Err(err) => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -546,22 +758,24 @@ async fn api_strip_metadata_copy(
     };
 
     let new_id = next_unique_id("clean");
-    let record = read_photo_record(&new_id, &dst_path);
-    let saved_path = dst_path.to_string_lossy().into_owned();
+    let record = read_photo_record(&new_id, &result.path);
+    let saved_path = result.path.to_string_lossy().into_owned();
     let download_url = format!("/api/photo/{new_id}/download");
 
     if let Ok(mut guard) = state.photos.write() {
         guard.push(IndexedPhoto {
             id: new_id,
-            disk_path: dst_path,
+            disk_path: result.path,
             record: record.clone(),
         });
     }
 
-    Json(WriteMetadataResponse {
+    Json(StripSingleResponse {
         saved_path,
         download_url,
         photo: record,
+        method: result.method,
+        warning: result.warning,
     })
     .into_response()
 }
@@ -607,15 +821,15 @@ async fn api_strip_metadata_batch(
         };
 
         match strip_metadata_copy(&src_path, None) {
-            Ok(dst_path) => {
+            Ok(result) => {
                 let new_id = next_unique_id("clean");
-                let record = read_photo_record(&new_id, &dst_path);
-                let saved_path = dst_path.to_string_lossy().into_owned();
+                let record = read_photo_record(&new_id, &result.path);
+                let saved_path = result.path.to_string_lossy().into_owned();
                 let download_url = format!("/api/photo/{new_id}/download");
 
                 new_indexed.push(IndexedPhoto {
                     id: new_id,
-                    disk_path: dst_path,
+                    disk_path: result.path,
                     record: record.clone(),
                 });
                 items.push(StripBatchItem {
@@ -623,6 +837,8 @@ async fn api_strip_metadata_batch(
                     saved_path,
                     download_url,
                     photo: record,
+                    method: result.method,
+                    warning: result.warning,
                 });
             }
             Err(err) => {
@@ -640,9 +856,12 @@ async fn api_strip_metadata_batch(
         }
     }
 
+    let warnings = items.iter().filter(|it| it.warning.is_some()).count();
+
     Json(StripBatchResponse {
         count: items.len(),
         failed: errors.len(),
+        warnings,
         items,
         errors,
     })
@@ -652,7 +871,7 @@ async fn api_strip_metadata_batch(
 async fn api_download_photo(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    Query(params): Query<ClipboardCopyParams>,
+    Query(params): Query<FilenameQueryParams>,
 ) -> impl IntoResponse {
     let found = state.photos.read().ok().and_then(|g| {
         g.iter()
@@ -685,11 +904,6 @@ async fn api_download_photo(
         bytes,
     )
         .into_response()
-}
-
-#[derive(Deserialize)]
-struct ClipboardCopyParams {
-    filename: Option<String>,
 }
 
 async fn api_copy_photo_to_clipboard(
@@ -726,7 +940,7 @@ async fn api_copy_photo_to_clipboard(
 }
 
 async fn api_copy_uploaded_to_clipboard(
-    Query(params): Query<ClipboardCopyParams>,
+    Query(params): Query<FilenameQueryParams>,
     body: Bytes,
 ) -> impl IntoResponse {
     if body.is_empty() {
@@ -737,17 +951,14 @@ async fn api_copy_uploaded_to_clipboard(
             .into_response();
     }
 
-    let raw_name = params
-        .filename
-        .as_deref()
-        .unwrap_or("exif_map_copy.jpg");
+    let raw_name = params.filename.as_deref().unwrap_or("exif_map_copy.jpg");
     let safe_name: String = Path::new(raw_name)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("exif_map_copy.jpg")
         .chars()
         .map(|c| {
-            if c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
                 '_'
             } else {
                 c
@@ -1114,5 +1325,98 @@ mod tests {
             Rational { num: 0, denom: 1 },
         ];
         assert!(dms_to_decimal(&dms, false).is_none());
+    }
+
+    #[test]
+    fn test_constant_time_eq_and_random_token() {
+        let t1 = generate_random_token();
+        let t2 = generate_random_token();
+        assert_eq!(t1.len(), 64);
+        assert_ne!(t1, t2);
+        assert!(constant_time_eq(t1.as_bytes(), t1.as_bytes()));
+        assert!(!constant_time_eq(t1.as_bytes(), t2.as_bytes()));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
+
+    async fn send_raw_http(port: u16, raw_req: String) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        tokio::task::spawn_blocking(move || {
+            let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+                .expect("Không thể kết nối server test");
+            stream
+                .write_all(raw_req.as_bytes())
+                .expect("Không thể gửi request");
+            let mut resp = String::new();
+            stream
+                .read_to_string(&mut resp)
+                .expect("Không thể đọc response");
+            resp
+        })
+        .await
+        .expect("Lỗi task TCP test")
+    }
+
+    #[tokio::test]
+    async fn test_api_security_middleware() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Không thể bind cổng ngẫu nhiên");
+        let port = listener.local_addr().unwrap().port();
+        let token = generate_random_token();
+        let app = build_router(AppState::new(port, token.clone()));
+
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let r_bad_host = send_raw_http(
+            port,
+            format!("GET /api/photos HTTP/1.1\r\nHost: evil.com:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_bad_host.starts_with("HTTP/1.1 403"));
+
+        let r_bad_origin = send_raw_http(
+            port,
+            format!("GET /api/photos HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.com\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_bad_origin.starts_with("HTTP/1.1 403"));
+
+        let r_cross_site = send_raw_http(
+            port,
+            format!("GET /api/photos HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_cross_site.starts_with("HTTP/1.1 403"));
+
+        let body = r#"{"folder":"/duong/dan/khong/ton/tai"}"#;
+        let r_no_token = send_raw_http(
+            port,
+            format!("POST /api/scan HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()),
+        )
+        .await;
+        assert!(r_no_token.starts_with("HTTP/1.1 401"));
+
+        let r_ok_post = send_raw_http(
+            port,
+            format!("POST /api/scan HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nX-Exif-Map-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()),
+        )
+        .await;
+        assert!(r_ok_post.starts_with("HTTP/1.1 400"));
+        assert!(r_ok_post.to_ascii_lowercase().contains("x-content-type-options: nosniff"));
+        assert!(r_ok_post.to_ascii_lowercase().contains("cache-control: no-store"));
+
+        let r_ok_get = send_raw_http(
+            port,
+            format!("GET /api/photos HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_ok_get.starts_with("HTTP/1.1 200"));
+        assert!(r_ok_get.to_ascii_lowercase().contains("x-content-type-options: nosniff"));
+        assert!(r_ok_get.to_ascii_lowercase().contains("cache-control: no-store"));
+
+        server_handle.abort();
     }
 }

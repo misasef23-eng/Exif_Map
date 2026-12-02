@@ -1,11 +1,12 @@
 [package]
 name = "Exif_Map"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
-description = "Rust local server + Web UI quản lý ảnh EXIF, OCR gốc hệ điều hành có cache, sửa/xóa sạch EXIF xuất bản sao bằng little_exif và xuất GeoJSON"
+description = "Rust local server + Web UI quản lý ảnh EXIF, OCR gốc hệ điều hành có cache, sửa/xóa sạch EXIF Whitelist (JPEG/PNG/WebP/exiftool/re-encode), bảo mật API cục bộ và xuất GeoJSON"
 
 [dependencies]
 axum = "0.8"
+getrandom = "0.2"
 kamadak-exif = "0.6"
 little_exif = "0.6"
 serde = { version = "1", features = ["derive"] }
