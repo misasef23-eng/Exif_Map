@@ -25,7 +25,12 @@ use std::sync::{Arc, RwLock};
 use walkdir::WalkDir;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
+const VENDOR_TAILWIND_JS: &str = include_str!("../web/vendor/tailwind.js");
+const VENDOR_LEAFLET_CSS: &str = include_str!("../web/vendor/leaflet.css");
+const VENDOR_LEAFLET_JS: &str = include_str!("../web/vendor/leaflet.js");
+const VENDOR_LUCIDE_JS: &str = include_str!("../web/vendor/lucide.min.js");
 const TOKEN_PLACEHOLDER: &str = "__EXIF_MAP_TOKEN__";
+const CSP_NONCE_PLACEHOLDER: &str = "__EXIF_MAP_CSP_NONCE__";
 const OCR_CACHE_FILE: &str = ".exif_map_ocr_cache.json";
 static COPY_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -37,6 +42,7 @@ const SUPPORTED_EXTS: &[&str] = &[
 struct SecurityConfig {
     port: u16,
     token: String,
+    csp_nonce: String,
 }
 
 #[derive(Clone)]
@@ -48,10 +54,15 @@ struct AppState {
 
 impl AppState {
     fn new(port: u16, token: String) -> Self {
+        let csp_nonce = generate_random_token();
         Self {
             photos: Arc::new(RwLock::new(Vec::new())),
             ocr_progress: Arc::new(RwLock::new(OcrProgress::default())),
-            security: SecurityConfig { port, token },
+            security: SecurityConfig {
+                port,
+                token,
+                csp_nonce,
+            },
         }
     }
 }
@@ -308,6 +319,10 @@ fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/", get(serve_index))
+        .route("/vendor/tailwind.js", get(serve_vendor_tailwind))
+        .route("/vendor/leaflet.css", get(serve_vendor_leaflet_css))
+        .route("/vendor/leaflet.js", get(serve_vendor_leaflet_js))
+        .route("/vendor/lucide.min.js", get(serve_vendor_lucide))
         .merge(api_routes)
         .with_state(state)
 }
@@ -351,13 +366,64 @@ async fn main() {
 }
 
 async fn serve_index(State(state): State<AppState>) -> impl IntoResponse {
-    let rendered = INDEX_HTML.replace(TOKEN_PLACEHOLDER, &state.security.token);
+    let nonce = &state.security.csp_nonce;
+    let rendered = INDEX_HTML
+        .replace(TOKEN_PLACEHOLDER, &state.security.token)
+        .replace(CSP_NONCE_PLACEHOLDER, nonce);
+    let csp = format!(
+        "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://server.arcgisonline.com; connect-src 'self' blob: data:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    );
     (
         [
-            (header::CACHE_CONTROL, "no-store"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CONTENT_SECURITY_POLICY, csp),
         ],
         Html(rendered),
+    )
+}
+
+async fn serve_vendor_tailwind() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        VENDOR_TAILWIND_JS,
+    )
+}
+
+async fn serve_vendor_leaflet_css() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        VENDOR_LEAFLET_CSS,
+    )
+}
+
+async fn serve_vendor_leaflet_js() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        VENDOR_LEAFLET_JS,
+    )
+}
+
+async fn serve_vendor_lucide() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        VENDOR_LUCIDE_JS,
     )
 }
 
@@ -1416,6 +1482,24 @@ mod tests {
         assert!(r_ok_get.starts_with("HTTP/1.1 200"));
         assert!(r_ok_get.to_ascii_lowercase().contains("x-content-type-options: nosniff"));
         assert!(r_ok_get.to_ascii_lowercase().contains("cache-control: no-store"));
+
+        let r_index = send_raw_http(
+            port,
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_index.starts_with("HTTP/1.1 200"));
+        assert!(r_index.to_ascii_lowercase().contains("content-security-policy:"));
+        assert!(r_index.contains(&token));
+        assert!(!r_index.contains(TOKEN_PLACEHOLDER));
+        assert!(!r_index.contains(CSP_NONCE_PLACEHOLDER));
+
+        let r_vendor = send_raw_http(
+            port,
+            format!("GET /vendor/leaflet.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_vendor.starts_with("HTTP/1.1 200"));
 
         server_handle.abort();
     }

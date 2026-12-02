@@ -100,23 +100,45 @@ pub fn write_metadata_copy(src_path: &Path, patch: &MetadataPatch) -> Result<Pat
     Ok(dst_path)
 }
 
-/// Kiểm tra hậu xử lý: đọc lại bản sao sạch bằng `kamadak-exif` và xác nhận không còn thẻ EXIF nào.
+/// Kiểm tra hậu xử lý: đọc lại bản sao sạch bằng `kamadak-exif` (xác nhận 0 thẻ EXIF)
+/// và quét chữ ký XMP/IPTC (`http://ns.adobe.com/xap/`, `<x:xmpmeta`, `Photoshop 3.0`)
+/// đối với JPEG/PNG/WebP để đảm bảo không sót metadata ẩn.
 pub fn verify_no_exif(path: &Path) -> Result<(), String> {
     let file =
         File::open(path).map_err(|e| format!("Không thể mở bản sao sạch để kiểm tra EXIF: {e}"))?;
     let mut reader = BufReader::new(file);
-    match ExifReader::new().read_from_container(&mut reader) {
-        Ok(exif_data) => {
-            if let Some(first) = exif_data.fields().next() {
+    if let Ok(exif_data) = ExifReader::new().read_from_container(&mut reader) {
+        if let Some(first) = exif_data.fields().next() {
+            return Err(format!(
+                "Kiểm tra hậu xử lý thất bại: vẫn còn thẻ EXIF ({}) trong bản sao sạch.",
+                first.tag
+            ));
+        }
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+        let bytes = fs::read(path)
+            .map_err(|e| format!("Không thể đọc bản sao sạch để kiểm tra XMP/IPTC: {e}"))?;
+        let forbidden: &[&[u8]] = &[
+            b"http://ns.adobe.com/xap/",
+            b"<x:xmpmeta",
+            b"Photoshop 3.0",
+        ];
+        for sig in forbidden {
+            if bytes.windows(sig.len()).any(|win| win == *sig) {
                 return Err(format!(
-                    "Kiểm tra hậu xử lý thất bại: vẫn còn thẻ EXIF ({}) trong bản sao sạch.",
-                    first.tag
+                    "Kiểm tra hậu xử lý thất bại: vẫn còn dấu vết metadata '{}' trong bản sao sạch.",
+                    String::from_utf8_lossy(sig)
                 ));
             }
-            Ok(())
         }
-        Err(_) => Ok(()),
     }
+    Ok(())
 }
 
 /// Thử gọi `exiftool -all= -overwrite_original` lên bản sao (nếu máy có cài exiftool).
