@@ -11,7 +11,7 @@ use std::process::Command;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Tên file cache plaintext cũ từng lưu ở thư mục chạy lệnh (chỉ dùng để phát hiện & nhắc xóa).
 pub const LEGACY_OCR_CACHE_FILE: &str = ".exif_map_ocr_cache.json";
@@ -31,31 +31,90 @@ pub struct OcrCacheEntry {
     pub text: String,
 }
 
+/// Nguồn cung cấp khóa mã hóa 256-bit cho cache OCR (tách trait để kiểm thử đầy đủ bằng khóa giả).
+pub trait KeyProvider {
+    fn load_or_create_key(&self) -> Result<[u8; 32], String>;
+}
+
+/// Nguồn khóa mặc định theo cơ chế bảo mật hệ điều hành (macOS Keychain / Windows DPAPI / Linux 0600).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OsKeyProvider;
+
+impl KeyProvider for OsKeyProvider {
+    fn load_or_create_key(&self) -> Result<[u8; 32], String> {
+        load_or_create_master_key()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OcrCache {
     pub entries: HashMap<String, OcrCacheEntry>,
 }
 
 impl OcrCache {
-    /// Đọc cache OCR đã mã hóa AEAD từ đĩa. Nếu tệp chưa tồn tại thì trả về cache rỗng.
-    /// Không bao giờ âm thầm đọc/ghi plaintext JSON.
+    /// Đọc cache OCR đã mã hóa AEAD từ đĩa bằng nguồn khóa mặc định của hệ điều hành.
+    /// Nếu tệp chưa tồn tại thì trả về cache rỗng. Không bao giờ âm thầm đọc/ghi plaintext JSON.
     pub fn load_encrypted(cache_path: &Path) -> Result<Self, String> {
+        Self::load_encrypted_with_provider(cache_path, &OsKeyProvider)
+    }
+
+    /// Đọc cache OCR đã mã hóa AEAD bằng `KeyProvider` chỉ định.
+    pub fn load_encrypted_with_provider(
+        cache_path: &Path,
+        provider: &dyn KeyProvider,
+    ) -> Result<Self, String> {
         if !cache_path.exists() {
             return Ok(Self::default());
         }
+        let key = provider.load_or_create_key()?;
         let blob = fs::read(cache_path)
             .map_err(|e| format!("Không thể đọc tệp cache OCR mã hóa: {e}"))?;
-        let key = load_or_create_master_key()?;
         let plaintext = decrypt_cache_bytes(&blob, &key)?;
         serde_json::from_slice(&plaintext)
             .map_err(|e| format!("Dữ liệu cache OCR sau giải mã bị hỏng: {e}"))
     }
 
-    /// Mã hóa AEAD (ChaCha20-Poly1305, nonce ngẫu nhiên mới mỗi lần ghi) và lưu nguyên tử với quyền 0600.
+    /// Dùng cho CLI / khôi phục an toàn:
+    /// - Trước hết lấy khóa qua `provider`: nếu Keychain bị từ chối hoặc khóa lỗi thì trả `Err` ngay
+    ///   và **không đụng tới tệp cũ**.
+    /// - Nếu lấy khóa thành công nhưng tệp `ocr_cache.enc` bị hỏng/không giải mã được, tự sao lưu
+    ///   tệp cũ sang `ocr_cache.enc.bak` trước khi trả về cache mới (không bao giờ ghi đè mất dấu).
+    pub fn try_load_or_backup(
+        cache_path: &Path,
+        provider: &dyn KeyProvider,
+    ) -> Result<(Self, Option<PathBuf>), String> {
+        let key = provider.load_or_create_key()?;
+        if !cache_path.exists() {
+            return Ok((Self::default(), None));
+        }
+        let blob = fs::read(cache_path)
+            .map_err(|e| format!("Không thể đọc tệp cache OCR mã hóa: {e}"))?;
+        match decrypt_cache_bytes(&blob, &key).and_then(|pt| {
+            serde_json::from_slice::<Self>(&pt)
+                .map_err(|e| format!("Dữ liệu cache OCR sau giải mã bị hỏng: {e}"))
+        }) {
+            Ok(loaded) => Ok((loaded, None)),
+            Err(_corrupt_err) => {
+                let bak = backup_unreadable_cache(cache_path)?;
+                Ok((Self::default(), bak))
+            }
+        }
+    }
+
+    /// Mã hóa AEAD (ChaCha20-Poly1305, nonce ngẫu nhiên mới mỗi lần ghi) và lưu với quyền 0600.
     pub fn save_encrypted(&self, cache_path: &Path) -> Result<(), String> {
+        self.save_encrypted_with_provider(cache_path, &OsKeyProvider)
+    }
+
+    /// Mã hóa AEAD và lưu tệp cache bằng `KeyProvider` chỉ định.
+    pub fn save_encrypted_with_provider(
+        &self,
+        cache_path: &Path,
+        provider: &dyn KeyProvider,
+    ) -> Result<(), String> {
         let plaintext = serde_json::to_vec(self)
             .map_err(|e| format!("Lỗi serialize OCR cache: {e}"))?;
-        let key = load_or_create_master_key()?;
+        let key = provider.load_or_create_key()?;
         let blob = encrypt_cache_bytes(&plaintext, &key)?;
         write_private_atomic(cache_path, &blob)
     }
@@ -173,18 +232,79 @@ pub fn remove_disk_cache(cache_path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Kiểm tra xem có còn file cache cũ không mã hóa (`.exif_map_ocr_cache.json`) ở thư mục hiện tại không.
-pub fn legacy_plaintext_exists() -> bool {
-    Path::new(LEGACY_OCR_CACHE_FILE).is_file()
+/// Đổi tên tệp cache bị hỏng sang `ocr_cache.enc.bak` (hoặc thêm hậu tố thời gian nếu `.bak` đã tồn tại)
+/// để không bao giờ âm thầm ghi đè mất dữ liệu cũ của người dùng.
+pub fn backup_unreadable_cache(cache_path: &Path) -> Result<Option<PathBuf>, String> {
+    if !cache_path.exists() {
+        return Ok(None);
+    }
+    let base_name = cache_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ocr_cache.enc");
+    let mut bak_path = cache_path.with_file_name(format!("{base_name}.bak"));
+    if bak_path.exists() {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        bak_path = cache_path.with_file_name(format!("{base_name}.bak.{secs}"));
+    }
+    fs::rename(cache_path, &bak_path).map_err(|e| {
+        format!(
+            "Không thể sao lưu tệp cache cũ '{}' sang '{}': {e}",
+            cache_path.display(),
+            bak_path.display()
+        )
+    })?;
+    Ok(Some(bak_path))
 }
 
-/// Xóa file cache cũ không mã hóa ở thư mục hiện tại (nếu người dùng xác nhận).
-pub fn remove_legacy_plaintext() -> Result<bool, String> {
-    let p = Path::new(LEGACY_OCR_CACHE_FILE);
-    if !p.exists() {
+fn collect_legacy_plaintext_paths(extra_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut seen = Vec::new();
+
+    let mut candidates = vec![PathBuf::from(LEGACY_OCR_CACHE_FILE)];
+    if let Some(dir) = extra_dir {
+        candidates.push(dir.join(LEGACY_OCR_CACHE_FILE));
+    }
+
+    for cand in candidates {
+        if cand.is_file() {
+            let canon = fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+            if !seen.contains(&canon) {
+                seen.push(canon);
+                found.push(cand);
+            }
+        }
+    }
+    found
+}
+
+/// Kiểm tra xem có còn file cache cũ không mã hóa (`.exif_map_ocr_cache.json`) ở thư mục hiện tại không.
+pub fn legacy_plaintext_exists() -> bool {
+    legacy_plaintext_exists_in(None)
+}
+
+/// Kiểm tra file cache cũ không mã hóa ở thư mục chạy lệnh lẫn thư mục ảnh đang quét (nếu có).
+pub fn legacy_plaintext_exists_in(extra_dir: Option<&Path>) -> bool {
+    !collect_legacy_plaintext_paths(extra_dir).is_empty()
+}
+
+/// Xóa toàn bộ file cache cũ không mã hóa tìm thấy ở thư mục chạy lệnh và thư mục ảnh đang quét.
+pub fn remove_legacy_plaintext_in(extra_dir: Option<&Path>) -> Result<bool, String> {
+    let paths = collect_legacy_plaintext_paths(extra_dir);
+    if paths.is_empty() {
         return Ok(false);
     }
-    fs::remove_file(p).map_err(|e| format!("Không thể xóa tệp cache cũ '{LEGACY_OCR_CACHE_FILE}': {e}"))?;
+    for p in paths {
+        fs::remove_file(&p).map_err(|e| {
+            format!(
+                "Không thể xóa tệp cache cũ '{}': {e}",
+                p.display()
+            )
+        })?;
+    }
     Ok(true)
 }
 
@@ -341,17 +461,22 @@ fn generate_random_key() -> Result<[u8; 32], String> {
 /// - Linux: lưu tệp khóa quyền 0600 ở `$XDG_DATA_HOME/exif_map/ocr_cache.key` (tách khỏi thư mục cache).
 static MASTER_KEY_CACHE: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
 
+/// Phân biệt chính xác lỗi "chưa tồn tại mục khóa trong macOS Keychain" (exit code 44 / `errSecItemNotFound`)
+/// với các lỗi khác (Keychain bị khóa, người dùng bấm Deny, lỗi hệ thống) để KHÔNG BAO GIỜ âm thầm ghi đè khóa cũ.
+#[allow(dead_code)]
+fn is_macos_keychain_not_found(exit_code: Option<i32>, stderr: &str) -> bool {
+    exit_code == Some(44) || stderr.to_ascii_lowercase().contains("could not be found")
+}
+
 fn load_or_create_master_key() -> Result<[u8; 32], String> {
     let lock = MASTER_KEY_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = lock.lock() {
-        if let Some(cached) = *guard {
-            return Ok(cached);
-        }
+    // Giữ Mutex xuyên suốt bước kiểm tra và nạp/tạo khóa để đảm bảo không bao giờ sinh 2 khóa song song
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = *guard {
+        return Ok(cached);
     }
     let key = load_or_create_master_key_uncached()?;
-    if let Ok(mut guard) = lock.lock() {
-        *guard = Some(key);
-    }
+    *guard = Some(key);
     Ok(key)
 }
 
@@ -368,11 +493,21 @@ fn load_or_create_master_key_uncached() -> Result<[u8; 32], String> {
 
         if find.status.success() {
             let secret = String::from_utf8_lossy(&find.stdout);
-            if let Some(key) = decode_hex_32(&secret) {
-                return Ok(key);
-            }
+            return decode_hex_32(&secret).ok_or_else(|| {
+                "Khóa OCR cache trong macOS Keychain bị hỏng định dạng. Từ chối tự ý ghi đè để tránh mất cache cũ — hãy kiểm tra hoặc xóa mục 'exif_map.ocr_cache' trong Keychain Access.".to_string()
+            });
         }
 
+        let find_stderr = String::from_utf8_lossy(&find.stderr).trim().to_string();
+        if !is_macos_keychain_not_found(find.status.code(), &find_stderr) {
+            return Err(format!(
+                "Không thể đọc khóa từ macOS Keychain (mã {:?}: {}). Từ chối tạo khóa mới để bảo vệ tệp cache cũ — vui lòng mở khóa Keychain hoặc bấm Allow.",
+                find.status.code(),
+                find_stderr
+            ));
+        }
+
+        // Chỉ tạo khóa mới khi chắc chắn chưa có mục khóa; KHÔNG dùng cờ -U để không bao giờ ghi đè ngầm
         let key = generate_random_key()?;
         let hex_key = encode_hex_32(&key);
         let mut child = Command::new("/usr/bin/security")
@@ -386,7 +521,7 @@ fn load_or_create_master_key_uncached() -> Result<[u8; 32], String> {
         if let Some(mut stdin) = child.stdin.take() {
             writeln!(
                 stdin,
-                "add-generic-password -U -s {SERVICE} -a {ACCOUNT} -w {hex_key}"
+                "add-generic-password -s {SERVICE} -a {ACCOUNT} -w {hex_key}"
             )
             .map_err(|e| format!("Lỗi truyền khóa vào macOS Keychain: {e}"))?;
         }
@@ -423,19 +558,23 @@ Write-Output ([BitConverter]::ToString($raw).Replace('-', '').ToLowerInvariant()
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .map_err(|e| format!("Không thể chạy PowerShell DPAPI để giải mã khóa: {e}"))?;
+                .map_err(|e| format!("Không thể chạy Windows PowerShell DPAPI để giải mã khóa: {e}"))?;
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(b64_blob.as_bytes());
             }
             let out = child
                 .wait_with_output()
                 .map_err(|e| format!("Lỗi chờ PowerShell DPAPI: {e}"))?;
-            if out.status.success() {
-                let hex = String::from_utf8_lossy(&out.stdout);
-                if let Some(key) = decode_hex_32(&hex) {
-                    return Ok(key);
-                }
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!(
+                    "Không thể giải mã tệp khóa DPAPI hiện có ({stderr}). Từ chối tạo khóa mới để tránh làm hỏng tệp cache cũ."
+                ));
             }
+            let hex = String::from_utf8_lossy(&out.stdout);
+            return decode_hex_32(&hex).ok_or_else(|| {
+                "Tệp khóa DPAPI hiện có bị hỏng định dạng. Từ chối tự ý ghi đè để tránh mất dữ liệu cache cũ.".to_string()
+            });
         }
 
         let key = generate_random_key()?;
@@ -455,7 +594,7 @@ Write-Output ([Convert]::ToBase64String($enc))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("Không thể chạy PowerShell DPAPI để tạo khóa: {e}"))?;
+            .map_err(|e| format!("Không thể chạy Windows PowerShell DPAPI để tạo khóa: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(hex_key.as_bytes());
         }
@@ -493,9 +632,9 @@ Write-Output ([Convert]::ToBase64String($enc))
         if key_path.is_file() {
             let hex = fs::read_to_string(&key_path)
                 .map_err(|e| format!("Không thể đọc tệp khóa OCR cache: {e}"))?;
-            if let Some(key) = decode_hex_32(&hex) {
-                return Ok(key);
-            }
+            return decode_hex_32(&hex).ok_or_else(|| {
+                "Tệp khóa OCR cache hiện có bị hỏng định dạng. Từ chối tự ý ghi đè để tránh mất dữ liệu cache cũ.".to_string()
+            });
         }
 
         let key = generate_random_key()?;
@@ -764,6 +903,20 @@ mod tests {
         assert!(decrypt_cache_bytes(&tampered_hdr, &key).is_err());
     }
 
+    struct StaticKeyProvider([u8; 32]);
+    impl KeyProvider for StaticKeyProvider {
+        fn load_or_create_key(&self) -> Result<[u8; 32], String> {
+            Ok(self.0)
+        }
+    }
+
+    struct FailingKeyProvider;
+    impl KeyProvider for FailingKeyProvider {
+        fn load_or_create_key(&self) -> Result<[u8; 32], String> {
+            Err("Keychain bị từ chối bởi người dùng".to_string())
+        }
+    }
+
     #[test]
     fn test_default_encrypted_cache_path_uses_os_cache_dir_not_cwd() {
         let path = default_encrypted_cache_path().expect("Phải xác định được thư mục Cache OS");
@@ -773,5 +926,109 @@ mod tests {
             Some("ocr_cache.enc")
         );
         assert!(path.to_string_lossy().contains("exif_map"));
+    }
+
+    #[test]
+    fn test_is_macos_keychain_not_found_distinguishes_missing_from_denied() {
+        assert!(is_macos_keychain_not_found(Some(44), ""));
+        assert!(is_macos_keychain_not_found(
+            Some(1),
+            "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain."
+        ));
+        assert!(!is_macos_keychain_not_found(
+            Some(128),
+            "security: SecKeychainItemCopyContent: User interaction is not allowed."
+        ));
+        assert!(!is_macos_keychain_not_found(Some(36), "Keychain is locked."));
+        assert!(!is_macos_keychain_not_found(None, ""));
+    }
+
+    #[test]
+    fn test_save_and_load_encrypted_with_key_provider_roundtrip_and_permissions() {
+        let mut nonce = [0u8; 4];
+        let _ = getrandom::getrandom(&mut nonce);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "exif_map_ocr_roundtrip_{}_{:02x}{:02x}{:02x}{:02x}",
+            std::process::id(),
+            nonce[0],
+            nonce[1],
+            nonce[2],
+            nonce[3]
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let img_path = temp_dir.join("cccd_sample.jpg");
+        fs::write(&img_path, b"fake_image_bytes").unwrap();
+        let cache_file = temp_dir.join("private_dir").join("ocr_cache.enc");
+
+        let good_provider = StaticKeyProvider([0x5Au8; 32]);
+        let bad_provider = StaticKeyProvider([0xA5u8; 32]);
+
+        let mut cache = OcrCache::default();
+        cache.insert(&img_path, "CCCD 001099012345 — Bí mật".to_string());
+        cache
+            .save_encrypted_with_provider(&cache_file, &good_provider)
+            .expect("Lưu tệp cache mã hóa phải thành công");
+
+        // Không được chứa bất kỳ chuỗi plaintext nào trên đĩa
+        let raw_disk = fs::read(&cache_file).unwrap();
+        assert!(!raw_disk.windows(b"001099012345".len()).any(|w| w == b"001099012345"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777;
+            let dir_mode = fs::metadata(cache_file.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600, "Tệp cache OCR phải có quyền 0600");
+            assert_eq!(dir_mode, 0o700, "Thư mục cache OCR phải có quyền 0700");
+        }
+
+        // Nạp lại đúng khóa -> khớp 100%
+        let loaded = OcrCache::load_encrypted_with_provider(&cache_file, &good_provider)
+            .expect("Đọc lại cache bằng đúng khóa phải thành công");
+        assert_eq!(
+            loaded.get_valid(&img_path).as_deref(),
+            Some("CCCD 001099012345 — Bí mật")
+        );
+
+        // Nạp sai khóa -> phải báo lỗi
+        assert!(OcrCache::load_encrypted_with_provider(&cache_file, &bad_provider).is_err());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_try_load_or_backup_preserves_corrupt_file_and_does_not_touch_on_key_error() {
+        let mut nonce = [0u8; 4];
+        let _ = getrandom::getrandom(&mut nonce);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "exif_map_ocr_backup_{}_{:02x}{:02x}{:02x}{:02x}",
+            std::process::id(),
+            nonce[0],
+            nonce[1],
+            nonce[2],
+            nonce[3]
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let cache_file = temp_dir.join("ocr_cache.enc");
+        fs::write(&cache_file, b"EXIFMAP_OCR1corrupted_ciphertext_payload").unwrap();
+
+        // 1. Lỗi khóa (ví dụ người dùng bấm Deny Keychain) -> trả Err và giữ nguyên tệp gốc
+        assert!(OcrCache::try_load_or_backup(&cache_file, &FailingKeyProvider).is_err());
+        assert!(cache_file.exists(), "Không được động vào tệp cache khi chưa lấy được khóa");
+
+        // 2. Lấy khóa thành công nhưng tệp hỏng -> sao lưu sang .bak và trả về cache mới sạch
+        let good_provider = StaticKeyProvider([0x33u8; 32]);
+        let (fresh, bak_opt) = OcrCache::try_load_or_backup(&cache_file, &good_provider)
+            .expect("Sao lưu tệp hỏng và khởi tạo cache mới phải thành công");
+        assert_eq!(fresh.len(), 0);
+        let bak_path = bak_opt.expect("Phải trả về đường dẫn tệp .bak đã sao lưu");
+        assert!(bak_path.exists(), "Tệp sao lưu .bak phải tồn tại");
+        assert!(!cache_file.exists(), "Tệp gốc hỏng đã được đổi tên sang .bak");
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

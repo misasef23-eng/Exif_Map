@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -36,7 +37,8 @@ const VENDOR_LUCIDE_JS: &str = include_str!("../web/vendor/lucide.min.js");
 const TOKEN_PLACEHOLDER: &str = "__EXIF_MAP_TOKEN__";
 const CSP_NONCE_PLACEHOLDER: &str = "__EXIF_MAP_CSP_NONCE__";
 // Cache OCR mặc định chỉ nằm trên RAM; khi bật lưu đĩa sẽ dùng ocr::default_encrypted_cache_path() (ChaCha20-Poly1305).
-const OCR_FLUSH_BATCH_SIZE: usize = 5;
+const OCR_FLUSH_MAX_PENDING: usize = 25;
+const OCR_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 static COPY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const SUPPORTED_EXTS: &[&str] = &[
@@ -67,6 +69,7 @@ struct AppState {
     ocr_cache_generation: Arc<AtomicU64>,
     ocr_disk_lock: Arc<Mutex<()>>,
     ocr_cache_path: Option<PathBuf>,
+    last_scanned_dir: Arc<RwLock<Option<PathBuf>>>,
     security: SecurityConfig,
 }
 
@@ -87,6 +90,7 @@ impl AppState {
             ocr_cache_generation: Arc::new(AtomicU64::new(0)),
             ocr_disk_lock: Arc::new(Mutex::new(())),
             ocr_cache_path: None,
+            last_scanned_dir: Arc::new(RwLock::new(None)),
             security: SecurityConfig {
                 port,
                 token,
@@ -429,38 +433,37 @@ fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-#[tokio::main]
-async fn main() {
-    let args: Vec<String> = env::args().collect();
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchMode {
+    Help,
+    Server {
+        port: u16,
+        persist_ocr_cache: bool,
+    },
+    Cli {
+        input: String,
+        output: Option<String>,
+        ocr_query: Option<String>,
+        persist_ocr_cache: bool,
+    },
+}
 
-    if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
-        eprintln!("Exif_Map — Quản lý ảnh EXIF, OCR gốc hệ điều hành, xóa/che mờ bản sao & xuất GeoJSON (không sửa file gốc)");
-        eprintln!("  Chế độ Web UI: {} [--serve [port]] [--persist-ocr-cache]", args[0]);
-        eprintln!(
-            "  Chế độ CLI:    {} <file_hoac_thu_muc> [output.geojson] [--ocr \"tu khoa\"] [--persist-ocr-cache]",
-            args[0]
-        );
-        eprintln!("  Lưu ý: Mặc định cache OCR chỉ lưu trên RAM (không ghi ổ cứng). Thêm --persist-ocr-cache (hoặc bật trên Web UI) để lưu mã hóa AEAD vào thư mục Cache hệ điều hành.");
-        process::exit(0);
+fn parse_launch_args(args: &[String]) -> Result<LaunchMode, String> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        return Ok(LaunchMode::Help);
     }
 
-    let first_is_server_flag = args.len() < 2
-        || matches!(
-            args[1].as_str(),
-            "--serve" | "-s" | "--persist-ocr-cache"
-        );
-
-    if !first_is_server_flag {
-        run_cli(&args[1..]);
-        return;
-    }
-
+    let mut explicit_serve = false;
     let mut port: u16 = 3030;
     let mut persist_ocr_cache = false;
-    let mut i = 1usize;
+    let mut ocr_query: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+
+    let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "--serve" | "-s" => {
+                explicit_serve = true;
                 if let Some(p) = args.get(i + 1).and_then(|s| s.parse::<u16>().ok()) {
                     port = p;
                     i += 2;
@@ -470,10 +473,82 @@ async fn main() {
             "--persist-ocr-cache" => {
                 persist_ocr_cache = true;
             }
-            _ => {}
+            "--ocr" => {
+                let Some(q) = args.get(i + 1) else {
+                    return Err("Thiếu từ khóa sau cờ --ocr.".to_string());
+                };
+                ocr_query = Some(q.clone());
+                i += 2;
+                continue;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("Tham số không hợp lệ: '{other}'. Dùng --help để xem hướng dẫn."));
+            }
+            pos => {
+                positionals.push(pos.to_string());
+            }
         }
         i += 1;
     }
+
+    if explicit_serve || (positionals.is_empty() && ocr_query.is_none()) {
+        if explicit_serve && !positionals.is_empty() {
+            return Err(format!(
+                "Không thể truyền đường dẫn '{}' cùng với cờ --serve.",
+                positionals[0]
+            ));
+        }
+        return Ok(LaunchMode::Server {
+            port,
+            persist_ocr_cache,
+        });
+    }
+
+    let Some(input) = positionals.first().cloned() else {
+        return Err("Chế độ CLI cần chỉ định đường dẫn thư mục hoặc tệp ảnh đầu vào.".to_string());
+    };
+    let output = positionals.get(1).cloned();
+    Ok(LaunchMode::Cli {
+        input,
+        output,
+        ocr_query,
+        persist_ocr_cache,
+    })
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = env::args().collect();
+    let program = args.first().map(|s| s.as_str()).unwrap_or("exif_map");
+
+    let (port, persist_ocr_cache) = match parse_launch_args(&args[1..]) {
+        Ok(LaunchMode::Help) => {
+            eprintln!("Exif_Map — Quản lý ảnh EXIF, OCR gốc hệ điều hành, xóa/che mờ bản sao & xuất GeoJSON (không sửa file gốc)");
+            eprintln!("  Chế độ Web UI: {program} [--serve [port]] [--persist-ocr-cache]");
+            eprintln!(
+                "  Chế độ CLI:    {program} <file_hoac_thu_muc> [output.geojson] [--ocr \"tu khoa\"] [--persist-ocr-cache]"
+            );
+            eprintln!("  Lưu ý: Mặc định cache OCR chỉ lưu trên RAM (không ghi ổ cứng). Thêm --persist-ocr-cache (hoặc bật trên Web UI) để lưu mã hóa AEAD vào thư mục Cache hệ điều hành.");
+            process::exit(0);
+        }
+        Ok(LaunchMode::Cli {
+            input,
+            output,
+            ocr_query,
+            persist_ocr_cache,
+        }) => {
+            run_cli(&input, output.as_deref(), ocr_query, persist_ocr_cache);
+            return;
+        }
+        Ok(LaunchMode::Server {
+            port,
+            persist_ocr_cache,
+        }) => (port, persist_ocr_cache),
+        Err(err) => {
+            eprintln!("Lỗi tham số: {err}");
+            process::exit(2);
+        }
+    };
 
     let token = generate_random_token();
     let state = AppState::new_with_ocr_persist(port, token, persist_ocr_cache);
@@ -608,42 +683,53 @@ async fn api_scan_folder(
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
-    let scan_task = tokio::task::spawn_blocking(move || -> Result<(Vec<IndexedPhoto>, bool), String> {
-        let canonical = fs::canonicalize(&raw_owned)
-            .map_err(|_| "Không tìm thấy đường dẫn thư mục hoặc tệp ảnh.".to_string())?;
+    let scan_task = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<IndexedPhoto>, bool, PathBuf), String> {
+            let canonical = fs::canonicalize(&raw_owned)
+                .map_err(|_| "Không tìm thấy đường dẫn thư mục hoặc tệp ảnh.".to_string())?;
 
-        if !canonical.is_dir() && !(canonical.is_file() && is_supported_image(&canonical)) {
-            return Err("Đường dẫn phải là thư mục hoặc tệp ảnh hợp lệ.".to_string());
-        }
-
-        let cache = cache_snapshot;
-        let paths = collect_image_paths(&canonical);
-        let mut indexed = Vec::with_capacity(paths.len());
-
-        for (idx, path) in paths.into_iter().enumerate() {
-            let id = format!("local-{idx}");
-            let mut record = read_photo_record(&id, &path);
-            if let Some(cached_text) = cache.get_valid(&path) {
-                record.ocr_text = if cached_text.is_empty() {
-                    None
-                } else {
-                    Some(cached_text)
-                };
-                record.ocr_status = "cached".to_string();
+            if !canonical.is_dir() && !(canonical.is_file() && is_supported_image(&canonical)) {
+                return Err("Đường dẫn phải là thư mục hoặc tệp ảnh hợp lệ.".to_string());
             }
-            indexed.push(IndexedPhoto {
-                id,
-                disk_path: path,
-                record,
-            });
-        }
 
-        let exiftool_ok = is_exiftool_available();
-        Ok((indexed, exiftool_ok))
-    })
+            let scanned_dir = if canonical.is_dir() {
+                canonical.clone()
+            } else {
+                canonical
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| canonical.clone())
+            };
+
+            let cache = cache_snapshot;
+            let paths = collect_image_paths(&canonical);
+            let mut indexed = Vec::with_capacity(paths.len());
+
+            for (idx, path) in paths.into_iter().enumerate() {
+                let id = format!("local-{idx}");
+                let mut record = read_photo_record(&id, &path);
+                if let Some(cached_text) = cache.get_valid(&path) {
+                    record.ocr_text = if cached_text.is_empty() {
+                        None
+                    } else {
+                        Some(cached_text)
+                    };
+                    record.ocr_status = "cached".to_string();
+                }
+                indexed.push(IndexedPhoto {
+                    id,
+                    disk_path: path,
+                    record,
+                });
+            }
+
+            let exiftool_ok = is_exiftool_available();
+            Ok((indexed, exiftool_ok, scanned_dir))
+        },
+    )
     .await;
 
-    let (indexed, exiftool_ok) = match scan_task {
+    let (indexed, exiftool_ok, scanned_dir) = match scan_task {
         Ok(Ok(res)) => res,
         Ok(Err(err)) => {
             return (
@@ -662,6 +748,9 @@ async fn api_scan_folder(
     };
 
     let records: Vec<PhotoRecord> = indexed.iter().map(|p| p.record.clone()).collect();
+    if let Ok(mut dir_guard) = state.last_scanned_dir.write() {
+        *dir_guard = Some(scanned_dir);
+    }
     if let Ok(mut guard) = state.photos.write() {
         *guard = indexed;
     }
@@ -1167,24 +1256,18 @@ async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
             .map(|g| g.clone())
             .unwrap_or_default();
         let mut pending_entries: Vec<(PathBuf, String)> = Vec::new();
-        let mut cache_invalidated = false;
+        let mut last_flush = Instant::now();
+        let mut cancelled = false;
 
         for (id, path) in jobs {
-            if !cache_invalidated
-                && bg_state.ocr_cache_generation.load(Ordering::Acquire) != start_gen
-            {
-                cache_invalidated = true;
+            // Nếu người dùng đã bấm "Xóa cache", dừng ngay vòng lặp — không tốn CPU và không bơm chữ mới vào RAM
+            if bg_state.ocr_cache_generation.load(Ordering::Acquire) != start_gen {
                 pending_entries.clear();
-                cache.clear();
+                cancelled = true;
+                break;
             }
 
-            let cached_opt = if cache_invalidated {
-                None
-            } else {
-                cache.get_valid(&path)
-            };
-
-            let (text_opt, status, hit_cache, had_error) = if let Some(cached) = cached_opt {
+            let (text_opt, status, hit_cache, had_error) = if let Some(cached) = cache.get_valid(&path) {
                 (
                     if cached.is_empty() { None } else { Some(cached) },
                     "cached".to_string(),
@@ -1194,10 +1277,8 @@ async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
             } else {
                 match ocr::recognize_text(&path) {
                     Ok(text) => {
-                        if !cache_invalidated {
-                            cache.insert(&path, text.clone());
-                            pending_entries.push((path.clone(), text.clone()));
-                        }
+                        cache.insert(&path, text.clone());
+                        pending_entries.push((path.clone(), text.clone()));
                         (
                             if text.is_empty() { None } else { Some(text) },
                             "done".to_string(),
@@ -1209,7 +1290,13 @@ async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
                 }
             };
 
+            // Kiểm tra lại thế hệ ngay trước khi ghi vào state.photos & ocr_progress (vì recognize_text có thể mất 1-2s)
             if let Ok(mut photos) = bg_state.photos.write() {
+                if bg_state.ocr_cache_generation.load(Ordering::Acquire) != start_gen {
+                    pending_entries.clear();
+                    cancelled = true;
+                    break;
+                }
                 if let Some(item) = photos.iter_mut().find(|p| p.id == id) {
                     item.record.ocr_text = text_opt;
                     item.record.ocr_status = status;
@@ -1217,6 +1304,11 @@ async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
             }
 
             if let Ok(mut prog) = bg_state.ocr_progress.write() {
+                if bg_state.ocr_cache_generation.load(Ordering::Acquire) != start_gen {
+                    pending_entries.clear();
+                    cancelled = true;
+                    break;
+                }
                 prog.done += 1;
                 if hit_cache {
                     prog.from_cache += 1;
@@ -1226,20 +1318,24 @@ async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
                 }
             }
 
-            // Lưu cuốn chiếu mỗi OCR_FLUSH_BATCH_SIZE (5) ảnh mới để không mất tiến độ nếu tắt app giữa chừng
-            if !cache_invalidated && pending_entries.len() >= OCR_FLUSH_BATCH_SIZE {
+            // Debounce lưu định kỳ: ghi sau mỗi 25 ảnh mới HOẶC mỗi 5 giây (tránh O(n²) trên thư mục lớn)
+            if !pending_entries.is_empty()
+                && (pending_entries.len() >= OCR_FLUSH_MAX_PENDING
+                    || last_flush.elapsed() >= OCR_FLUSH_INTERVAL)
+            {
                 if !flush_ocr_entries_if_generation_matches(
                     &bg_state,
                     start_gen,
                     &mut pending_entries,
                 ) {
-                    cache_invalidated = true;
-                    cache.clear();
+                    cancelled = true;
+                    break;
                 }
+                last_flush = Instant::now();
             }
         }
 
-        if !cache_invalidated && !pending_entries.is_empty() {
+        if !cancelled && !pending_entries.is_empty() {
             let _ = flush_ocr_entries_if_generation_matches(
                 &bg_state,
                 start_gen,
@@ -1247,8 +1343,13 @@ async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
             );
         }
 
-        if let Ok(mut prog) = bg_state.ocr_progress.write() {
-            prog.running = false;
+        // Chỉ tắt cờ running nếu thế hệ chưa đổi (tránh ghi đè đợt OCR mới nếu người dùng vừa xóa rồi chạy lại)
+        if !cancelled {
+            if let Ok(mut prog) = bg_state.ocr_progress.write() {
+                if bg_state.ocr_cache_generation.load(Ordering::Acquire) == start_gen {
+                    prog.running = false;
+                }
+            }
         }
     });
 
@@ -1291,6 +1392,8 @@ struct OcrCacheStatusResponse {
 #[serde(rename_all = "camelCase")]
 struct OcrCacheModeRequest {
     persist: bool,
+    #[serde(default)]
+    remove_disk: bool,
 }
 
 #[derive(Deserialize)]
@@ -1308,6 +1411,7 @@ fn build_ocr_cache_status(state: &AppState) -> OcrCacheStatusResponse {
     let cache_path = path_opt
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let extra_dir = state.last_scanned_dir.read().ok().and_then(|g| g.clone());
 
     OcrCacheStatusResponse {
         persist_disk,
@@ -1320,7 +1424,7 @@ fn build_ocr_cache_status(state: &AppState) -> OcrCacheStatusResponse {
         cache_path,
         key_storage: ocr::key_storage_description(),
         disk_file_exists,
-        legacy_plaintext_found: ocr::legacy_plaintext_exists(),
+        legacy_plaintext_found: ocr::legacy_plaintext_exists_in(extra_dir.as_deref()),
         legacy_file_name: ocr::LEGACY_OCR_CACHE_FILE,
     }
 }
@@ -1342,6 +1446,7 @@ async fn api_ocr_cache_set_mode(
     Json(payload): Json<OcrCacheModeRequest>,
 ) -> impl IntoResponse {
     let want_persist = payload.persist;
+    let remove_disk = payload.remove_disk;
     let st = state.clone();
 
     let work = tokio::task::spawn_blocking(move || -> Result<OcrCacheStatusResponse, String> {
@@ -1365,6 +1470,11 @@ async fn api_ocr_cache_set_mode(
             st.ocr_persist_disk.store(true, Ordering::Relaxed);
         } else {
             st.ocr_persist_disk.store(false, Ordering::Relaxed);
+            if remove_disk {
+                if let Ok(cache_path) = st.resolve_ocr_cache_path() {
+                    let _ = ocr::remove_disk_cache(&cache_path)?;
+                }
+            }
         }
         Ok(build_ocr_cache_status(&st))
     })
@@ -1399,19 +1509,33 @@ async fn api_ocr_cache_clear(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
 
-            // Tăng thế hệ trước khi xóa để vô hiệu hóa mọi đợt OCR đang chạy song song
+            // Tăng thế hệ trước khi xóa để dừng ngay mọi đợt OCR đang chạy song song
             st.ocr_cache_generation.fetch_add(1, Ordering::AcqRel);
             let ocr_was_running = st.ocr_progress.read().map(|p| p.running).unwrap_or(false);
 
+            // 1. Xóa sạch cache dedup trên RAM
             if let Ok(mut guard) = st.ocr_cache.write() {
                 guard.clear();
             }
+            // 2. Xóa sạch toàn bộ bản sao ocr_text đang giữ trong state.photos (tránh lộ qua /api/photos, /api/search, UI)
+            if let Ok(mut photos) = st.photos.write() {
+                for item in photos.iter_mut() {
+                    item.record.ocr_text = None;
+                    item.record.ocr_status = "pending".to_string();
+                }
+            }
+            // 3. Reset tiến độ OCR về 0/0
+            if let Ok(mut prog) = st.ocr_progress.write() {
+                *prog = OcrProgress::default();
+            }
+
             let disk_removed = match st.resolve_ocr_cache_path() {
                 Ok(p) => ocr::remove_disk_cache(&p)?,
                 Err(_) => false,
             };
+            let extra_dir = st.last_scanned_dir.read().ok().and_then(|g| g.clone());
             let legacy_removed = if remove_legacy {
-                ocr::remove_legacy_plaintext()?
+                ocr::remove_legacy_plaintext_in(extra_dir.as_deref())?
             } else {
                 false
             };
@@ -1946,34 +2070,19 @@ async fn api_geojson(State(state): State<AppState>) -> impl IntoResponse {
     })
 }
 
-fn run_cli(cli_args: &[String]) {
-    let input_arg = &cli_args[0];
-    let mut output_arg: Option<&str> = None;
-    let mut ocr_query: Option<String> = None;
-    let mut persist_ocr_cache = false;
-    let mut i = 1;
-    while i < cli_args.len() {
-        if cli_args[i] == "--ocr" && i + 1 < cli_args.len() {
-            ocr_query = Some(cli_args[i + 1].clone());
-            i += 2;
-        } else if cli_args[i] == "--persist-ocr-cache" {
-            persist_ocr_cache = true;
-            i += 1;
-        } else if output_arg.is_none() && !cli_args[i].starts_with("--") {
-            output_arg = Some(cli_args[i].as_str());
-            i += 1;
-        } else {
-            i += 1;
-        }
-    }
-
+fn run_cli(
+    input_arg: &str,
+    output_arg: Option<&str>,
+    ocr_query: Option<String>,
+    persist_ocr_cache: bool,
+) {
     let input_path = Path::new(input_arg);
     if !input_path.exists() {
         eprintln!("Lỗi: Không tìm thấy đường dẫn '{}'", input_path.display());
         process::exit(1);
     }
 
-    let cache_path_opt = if persist_ocr_cache {
+    let initial_cache_path = if persist_ocr_cache {
         match ocr::default_encrypted_cache_path() {
             Ok(p) => Some(p),
             Err(err) => {
@@ -1985,14 +2094,29 @@ fn run_cli(cli_args: &[String]) {
         None
     };
 
-    let mut cache = match &cache_path_opt {
-        Some(p) => OcrCache::load_encrypted(p).unwrap_or_else(|err| {
-            eprintln!("⚠️ Không thể nạp cache OCR mã hóa ({err}); khởi tạo cache mới.");
-            OcrCache::default()
-        }),
-        None => OcrCache::default(),
+    // Bảo vệ tệp cache cũ: nếu lỗi khóa (Keychain/DPAPI từ chối) -> giữ nguyên tệp cũ và chạy RAM-only;
+    // nếu khóa mở được nhưng tệp cache hỏng -> sao lưu sang `.bak` trước khi tạo mới.
+    let (mut cache, cache_path_opt) = match initial_cache_path {
+        Some(p) => match OcrCache::try_load_or_backup(&p, &ocr::OsKeyProvider) {
+            Ok((loaded, Some(bak_path))) => {
+                eprintln!(
+                    "⚠️ Tệp cache OCR mã hóa bị lỗi giải mã; đã sao lưu bản cũ sang '{}' và tạo cache mới.",
+                    bak_path.display()
+                );
+                (loaded, Some(p))
+            }
+            Ok((loaded, None)) => (loaded, Some(p)),
+            Err(err) => {
+                eprintln!(
+                    "⚠️ Không thể mở khóa cache OCR mã hóa ({err}). Tệp cache cũ được giữ nguyên; chạy phiên này ở chế độ Chỉ lưu RAM."
+                );
+                (OcrCache::default(), None)
+            }
+        },
+        None => (OcrCache::default(), None),
     };
     let mut unsaved_ocr_count = 0usize;
+    let mut last_flush = Instant::now();
     let needle = ocr_query.as_deref().map(normalize_vi);
 
     let image_paths = collect_image_paths(input_path);
@@ -2011,13 +2135,16 @@ fn run_cli(cli_args: &[String]) {
                     Ok(t) => {
                         cache.insert(path, t.clone());
                         unsaved_ocr_count += 1;
-                        if unsaved_ocr_count >= OCR_FLUSH_BATCH_SIZE {
+                        if unsaved_ocr_count >= OCR_FLUSH_MAX_PENDING
+                            || last_flush.elapsed() >= OCR_FLUSH_INTERVAL
+                        {
                             if let Some(ref p) = cache_path_opt {
                                 if let Err(err) = cache.save_encrypted(p) {
                                     eprintln!("⚠️ Không thể lưu định kỳ cache OCR mã hóa: {err}");
                                 }
                             }
                             unsaved_ocr_count = 0;
+                            last_flush = Instant::now();
                         }
                         t
                     }
@@ -2534,13 +2661,42 @@ mod tests {
         fs::write(&temp_cache_file, b"sentinel_test_blob").unwrap();
 
         let state = AppState::new(port, token.clone()).with_ocr_cache_path(temp_cache_file.clone());
+        // Nạp sẵn 1 ảnh có chữ OCR nhạy cảm & tiến độ 5/10 để kiểm chứng P0 clear xóa sạch RAM + reset progress
+        if let Ok(mut photos) = state.photos.write() {
+            photos.push(IndexedPhoto {
+                id: "local-0".to_string(),
+                disk_path: temp_dir.join("cccd.jpg"),
+                record: PhotoRecord {
+                    id: "local-0".to_string(),
+                    filename: "cccd.jpg".to_string(),
+                    path: "cccd.jpg".to_string(),
+                    size_bytes: 123,
+                    thumb_url: "/api/photo/local-0".to_string(),
+                    lat: None,
+                    lon: None,
+                    altitude: None,
+                    datetime: None,
+                    camera_make: None,
+                    camera_model: None,
+                    focal_length: None,
+                    f_number: None,
+                    iso: None,
+                    ocr_text: Some("CCCD 012345678901".to_string()),
+                    ocr_status: "done".to_string(),
+                },
+            });
+        }
+        if let Ok(mut prog) = state.ocr_progress.write() {
+            prog.done = 5;
+            prog.total = 10;
+        }
         let app = build_router(state);
 
         let server_handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
 
-        // 1. Mặc định phải là chế độ chỉ lưu RAM (persistDisk: false)
+        // 1. Mặc định phải là chế độ chỉ lưu RAM (persistDisk: false) và báo rõ còn tệp trên đĩa
         let r_status = send_raw_http(
             port,
             format!(
@@ -2565,7 +2721,22 @@ mod tests {
         .await;
         assert!(r_unauth.starts_with("HTTP/1.1 401"));
 
-        // 3. POST xóa cache đủ token -> 200 và chỉ xóa file tạm của test
+        // 3. POST tắt lưu đĩa kèm removeDisk:true -> xóa tệp tạm trên đĩa (P1)
+        let mode_del_body = r#"{"persist":false,"removeDisk":true}"#;
+        let r_mode_del = send_raw_http(
+            port,
+            format!(
+                "POST /api/ocr/cache/mode HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nX-Exif-Map-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{mode_del_body}",
+                mode_del_body.len()
+            ),
+        )
+        .await;
+        assert!(r_mode_del.starts_with("HTTP/1.1 200"));
+        assert!(r_mode_del.contains("\"diskFileExists\":false"));
+        assert!(!temp_cache_file.exists());
+
+        // Tạo lại tệp tạm rồi kiểm tra POST /api/ocr/cache/clear (P0: xóa cả RAM photos.ocr_text + reset progress + xóa đĩa)
+        fs::write(&temp_cache_file, b"sentinel_test_blob_2").unwrap();
         let clear_body = r#"{"removeLegacy":false}"#;
         let r_clear = send_raw_http(
             port,
@@ -2579,6 +2750,39 @@ mod tests {
         assert!(r_clear.contains("\"entriesCount\":0"));
         assert!(r_clear.contains("\"diskRemoved\":true"));
         assert!(!temp_cache_file.exists(), "Tệp cache tạm của test phải đã bị xóa");
+
+        // Xác minh P0: /api/photos, /api/search và /api/ocr/status không còn chữ nhạy cảm & progress đã reset 0/0
+        let r_photos = send_raw_http(
+            port,
+            format!(
+                "GET /api/photos HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r_photos.starts_with("HTTP/1.1 200"));
+        assert!(!r_photos.contains("012345678901"), "ocr_text trong state.photos phải đã bị xóa sạch");
+        assert!(r_photos.contains("\"ocrStatus\":\"pending\""));
+
+        let r_search = send_raw_http(
+            port,
+            format!(
+                "GET /api/search?q=012345678901 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r_search.starts_with("HTTP/1.1 200"));
+        assert!(!r_search.contains("cccd.jpg"), "Tìm kiếm không được ra chữ OCR sau khi đã xóa cache");
+
+        let r_ocr_st = send_raw_http(
+            port,
+            format!(
+                "GET /api/ocr/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r_ocr_st.starts_with("HTTP/1.1 200"));
+        assert!(r_ocr_st.contains("\"done\":0"));
+        assert!(r_ocr_st.contains("\"total\":0"));
 
         server_handle.abort();
         let _ = fs::remove_dir_all(&temp_dir);
@@ -2616,6 +2820,59 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_parse_launch_args_handles_server_and_cli_flag_orders() {
+        let to_vec = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            parse_launch_args(&to_vec(&[])),
+            Ok(LaunchMode::Server {
+                port: 3030,
+                persist_ocr_cache: false
+            })
+        );
+        assert_eq!(
+            parse_launch_args(&to_vec(&["--persist-ocr-cache"])),
+            Ok(LaunchMode::Server {
+                port: 3030,
+                persist_ocr_cache: true
+            })
+        );
+        assert_eq!(
+            parse_launch_args(&to_vec(&["--serve", "8080", "--persist-ocr-cache"])),
+            Ok(LaunchMode::Server {
+                port: 8080,
+                persist_ocr_cache: true
+            })
+        );
+        // Lỗi P2 cũ: đặt --persist-ocr-cache trước đường dẫn giờ phải vào đúng chế độ CLI
+        assert_eq!(
+            parse_launch_args(&to_vec(&["--persist-ocr-cache", "/duong/dan/anh"])),
+            Ok(LaunchMode::Cli {
+                input: "/duong/dan/anh".to_string(),
+                output: None,
+                ocr_query: None,
+                persist_ocr_cache: true
+            })
+        );
+        assert_eq!(
+            parse_launch_args(&to_vec(&[
+                "/duong/dan/anh",
+                "out.geojson",
+                "--ocr",
+                "hà nội",
+                "--persist-ocr-cache"
+            ])),
+            Ok(LaunchMode::Cli {
+                input: "/duong/dan/anh".to_string(),
+                output: Some("out.geojson".to_string()),
+                ocr_query: Some("hà nội".to_string()),
+                persist_ocr_cache: true
+            })
+        );
+        assert_eq!(parse_launch_args(&to_vec(&["--help"])), Ok(LaunchMode::Help));
     }
 
 }

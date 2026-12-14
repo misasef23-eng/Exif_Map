@@ -251,8 +251,12 @@
           <button id="btnCloseOcrNotice" type="button" aria-label="Đóng thông báo" class="text-amber-700/70 hover:text-amber-950 px-1 rounded leading-none text-xs shrink-0">&times;</button>
         </div>
       </div>
+      <div id="ocrDiskLeftoverBox" class="hidden mt-2 p-2 rounded-xl bg-amber-50 border border-amber-200 text-[10px] text-amber-900 flex items-center justify-between gap-2">
+        <span class="leading-snug">Đang ở chế độ Chỉ RAM, nhưng trên ổ cứng vẫn còn tệp mã hóa cũ <code>ocr_cache.enc</code>.</span>
+        <button id="btnDeleteDiskLeftover" type="button" class="px-2 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold shrink-0 transition">Xóa file đĩa</button>
+      </div>
       <div id="ocrLegacyWarnBox" class="hidden mt-2 p-2 rounded-xl bg-amber-50 border border-amber-200 text-[10px] text-amber-900 flex items-center justify-between gap-2">
-        <span class="leading-snug">Phát hiện file cache cũ không mã hóa <code>.exif_map_ocr_cache.json</code> trong thư mục chạy lệnh.</span>
+        <span class="leading-snug">Phát hiện file cache cũ không mã hóa <code>.exif_map_ocr_cache.json</code>.</span>
         <button id="btnDeleteLegacyOcrCache" type="button" class="px-2 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold shrink-0 transition">Xóa file cũ</button>
       </div>
       <div id="ocrProgressWrap" class="hidden mt-2">
@@ -2418,6 +2422,7 @@
         updateCameraFilterOptions();
         renderAll(true);
         const cached = state.photos.filter((p) => p.ocrStatus === 'cached').length;
+        refreshOcrCacheStatus();
         showToast(`Đã quét ${state.photos.length} ảnh (có sẵn ${cached} ảnh từ OCR cache).`);
       } catch (_err) {
         showToast('Không kết nối được Rust local server.');
@@ -2441,7 +2446,7 @@
           showToast('Đang chạy OCR (Chỉ RAM — tắt server sẽ mất cache). Bật "Lưu cache OCR mã hóa" ngay bên dưới nếu muốn giữ lại.', 5200);
         } else {
           showOcrCacheNotice('encrypt', false);
-          showToast('Đang chạy OCR hệ điều hành (tự động lưu mã hóa cuốn chiếu mỗi 5 ảnh)...', 4200);
+          showToast('Đang chạy OCR hệ điều hành (tự động lưu mã hóa định kỳ mỗi 25 ảnh hoặc 5 giây)...', 4200);
         }
         startOcrPolling();
       } catch (_err) {
@@ -2493,36 +2498,46 @@
 
     function getOcrCacheNoticeContent(topic) {
       const isDisk = Boolean(ocrCacheState && ocrCacheState.persistDisk);
+      const hasLeftoverDisk = !isDisk && Boolean(ocrCacheState && ocrCacheState.diskFileExists);
       const storage = (ocrCacheState && ocrCacheState.keyStorage) || 'AEAD ChaCha20-Poly1305';
       const pathHint = ocrCacheState && ocrCacheState.cachePath ? ` Vị trí: ${ocrCacheState.cachePath}.` : '';
 
       if (topic === 'ram_run' || (topic === 'ram' && !isDisk)) {
+        const diskNote = hasLeftoverDisk
+          ? ' Lưu ý: trên ổ cứng vẫn còn tệp ocr_cache.enc cũ từ lần bật trước — bấm "Xóa file đĩa" nếu muốn xóa sạch hoàn toàn.'
+          : '';
         return {
           tone: 'amber',
-          title: 'Đang dùng chế độ Chỉ lưu RAM (mặc định)',
-          body: 'Nội dung chữ OCR không được ghi ra ổ cứng — tắt server sẽ mất cache và lần mở sau phải OCR lại từ đầu (macOS Vision khá chậm với nhiều ảnh). Hãy tích "Lưu cache OCR mã hóa" ngay bên dưới (hoặc chạy với --persist-ocr-cache) nếu muốn giữ kết quả.'
+          title: hasLeftoverDisk ? 'Chế độ Chỉ lưu RAM (còn tệp cũ trên đĩa)' : 'Đang dùng chế độ Chỉ lưu RAM (mặc định)',
+          body: `Nội dung chữ OCR mới không được ghi ra ổ cứng — tắt server sẽ mất cache RAM và lần mở sau phải OCR lại từ đầu (macOS Vision khá chậm với nhiều ảnh). Tích "Lưu cache OCR mã hóa" bên dưới (hoặc chạy với --persist-ocr-cache) nếu muốn giữ kết quả.${diskNote}`
         };
       }
       if (topic === 'encrypt' || (topic === 'badge' && isDisk)) {
         return {
           tone: 'indigo',
           title: `Lưu đĩa mã hóa (${storage}) — Lưu ý giới hạn bảo mật`,
-          body: `Tự động lưu cuốn chiếu mỗi 5 ảnh để không mất tiến độ nếu tắt app giữa chừng. Mã hóa chống lộ chữ khi sao lưu ổ cứng, đồng bộ cloud hoặc tài khoản khác đọc file — nhưng KHÔNG chống được phần mềm độc hại chạy dưới chính tài khoản máy hiện tại của bạn.${pathHint}`
+          body: `Tự động lưu định kỳ mỗi 25 ảnh mới hoặc mỗi 5 giây để không mất tiến độ nếu tắt app giữa chừng. Mã hóa chống lộ chữ khi sao lưu ổ cứng, đồng bộ cloud hoặc tài khoản khác đọc file — nhưng KHÔNG chống được phần mềm độc hại chạy dưới chính tài khoản máy hiện tại của bạn.${pathHint}`
         };
       }
       if (topic === 'clear') {
         return {
           tone: 'rose',
-          title: 'Xóa cache OCR an toàn (kể cả khi đang quét)',
-          body: 'Xóa sạch toàn bộ cache trên RAM và tệp ocr_cache.enc trên đĩa, đồng thời chặn đợt OCR đang chạy ghi ngược lại. Lưu ý: khóa mã hóa trong Keychain/DPAPI vẫn được giữ lại (không nguy hiểm, giúp lần sau bật lại đỡ hỏi cấp quyền lại).'
+          title: 'Xóa sạch chữ OCR (RAM + danh sách ảnh + đĩa)',
+          body: 'Xóa sạch toàn bộ cache trên RAM, xóa chữ OCR đang hiển thị trong danh sách ảnh/tìm kiếm, dừng ngay đợt OCR đang chạy và xóa tệp ocr_cache.enc trên đĩa. Lưu ý: khóa mã hóa trong Keychain/DPAPI vẫn được giữ lại (không chứa dữ liệu ảnh, giúp lần sau bật đỡ hỏi quyền lại).'
         };
       }
       return {
         tone: 'amber',
-        title: isDisk ? 'Cache OCR mã hóa đang bật' : 'Cache OCR mặc định chỉ lưu RAM',
+        title: isDisk
+          ? 'Cache OCR mã hóa đang bật'
+          : hasLeftoverDisk
+            ? 'Chỉ lưu RAM (vẫn còn tệp ocr_cache.enc cũ trên đĩa)'
+            : 'Cache OCR mặc định chỉ lưu RAM',
         body: isDisk
-          ? `Đang lưu cuốn chiếu mỗi 5 ảnh (${storage}). Chống lộ file backup/cloud nhưng không chống mã độc chạy cùng tài khoản user.${pathHint}`
-          : 'Tắt server là xóa sạch cache (lần sau phải OCR lại). Tích "Lưu cache OCR mã hóa" nếu muốn giữ lại giữa các phiên.'
+          ? `Đang lưu định kỳ mỗi 25 ảnh hoặc 5 giây (${storage}). Chống lộ file backup/cloud nhưng không chống mã độc chạy cùng tài khoản user.${pathHint}`
+          : hasLeftoverDisk
+            ? `Phiên này không ghi thêm ra đĩa, nhưng tệp mã hóa cũ vẫn nằm tại ổ cứng. Bấm "Xóa file đĩa" bên dưới nếu muốn dọn sạch.${pathHint}`
+            : 'Tắt server là xóa sạch cache (lần sau phải OCR lại). Tích "Lưu cache OCR mã hóa" nếu muốn giữ lại giữa các phiên.'
       };
     }
 
@@ -2575,17 +2590,25 @@
       ocrCacheState = { ...ocrCacheState, ...st };
       const toggle = document.getElementById('ocrPersistToggle');
       const badge = document.getElementById('ocrCacheModeBadge');
+      const leftoverBox = document.getElementById('ocrDiskLeftoverBox');
       const legacyBox = document.getElementById('ocrLegacyWarnBox');
+      const hasLeftoverDisk = !st.persistDisk && Boolean(st.diskFileExists);
       if (toggle) toggle.checked = Boolean(st.persistDisk);
       if (badge) {
         const countSuffix = st.entriesCount > 0 ? ` · ${st.entriesCount}` : '';
         if (st.persistDisk) {
           badge.className = 'px-1.5 py-0.5 rounded-full font-semibold bg-indigo-100 text-indigo-800 cursor-help';
           badge.textContent = `Mã hóa đĩa${countSuffix}`;
+        } else if (hasLeftoverDisk) {
+          badge.className = 'px-1.5 py-0.5 rounded-full font-semibold bg-amber-100 text-amber-800 cursor-help';
+          badge.textContent = `Chỉ RAM · còn file đĩa`;
         } else {
           badge.className = 'px-1.5 py-0.5 rounded-full font-semibold bg-emerald-100 text-emerald-800 cursor-help';
           badge.textContent = `Chỉ RAM${countSuffix}`;
         }
+      }
+      if (leftoverBox) {
+        leftoverBox.classList.toggle('hidden', !hasLeftoverDisk);
       }
       if (legacyBox) {
         legacyBox.classList.toggle('hidden', !st.legacyPlaintextFound);
@@ -2604,15 +2627,42 @@
       }
     }
 
+    async function handleDeleteLeftoverDiskFile() {
+      if (!window.confirm('Xóa tệp ocr_cache.enc cũ khỏi ổ cứng (giữ nguyên phiên RAM hiện tại)?')) return;
+      try {
+        const res = await apiFetch('/api/ocr/cache/mode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ persist: false, removeDisk: true })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error || 'Không thể xóa tệp cache trên đĩa.');
+          return;
+        }
+        renderOcrCacheStatus(data);
+        showOcrCacheNotice('ram', false);
+        showToast('Đã xóa sạch tệp ocr_cache.enc trên ổ cứng.');
+      } catch (_err) {
+        showToast('Không kết nối được Rust local server.');
+      }
+    }
+
     async function handleToggleOcrPersist(e) {
       const toggle = e.target;
       const wantPersist = Boolean(toggle.checked);
+      let removeDisk = false;
+      if (!wantPersist && ocrCacheState && ocrCacheState.diskFileExists) {
+        removeDisk = window.confirm(
+          'Bạn đang chuyển về chế độ Chỉ lưu RAM.\n\nTrên ổ cứng vẫn còn tệp cache mã hóa cũ (ocr_cache.enc). Bấm OK để XÓA LUÔN tệp đó khỏi ổ cứng, hoặc bấm Cancel để giữ lại cho lần bật sau.'
+        );
+      }
       toggle.disabled = true;
       try {
         const res = await apiFetch('/api/ocr/cache/mode', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ persist: wantPersist })
+          body: JSON.stringify({ persist: wantPersist, removeDisk })
         });
         const data = await res.json();
         if (!res.ok) {
@@ -2622,12 +2672,12 @@
         }
         renderOcrCacheStatus(data);
         showOcrCacheNotice(data.persistDisk ? 'encrypt' : 'ram', false);
-        showToast(
-          data.persistDisk
-            ? `Đã bật lưu mã hóa (${data.keyStorage}, lưu cuốn chiếu mỗi 5 ảnh). Lưu ý: không chống mã độc chạy cùng tài khoản máy.`
-            : 'Đã chuyển về Chỉ lưu RAM — tắt server sẽ mất cache và lần sau phải OCR lại.',
-          5200
-        );
+        let toastMsg = data.persistDisk
+          ? `Đã bật lưu mã hóa (${data.keyStorage}, lưu mỗi 25 ảnh hoặc 5 giây). Lưu ý: không chống mã độc chạy cùng tài khoản máy.`
+          : data.diskFileExists
+            ? 'Đã chuyển về Chỉ lưu RAM. Lưu ý: tệp ocr_cache.enc cũ vẫn còn trên đĩa (bấm "Xóa file đĩa" nếu muốn xóa sạch).'
+            : 'Đã chuyển về Chỉ lưu RAM và không còn tệp cache nào trên ổ cứng.';
+        showToast(toastMsg, 5200);
       } catch (_err) {
         toggle.checked = !wantPersist;
         showToast('Không kết nối được Rust local server để đổi chế độ cache OCR.');
@@ -2638,8 +2688,8 @@
 
     async function handleClearOcrCache(removeLegacy = false) {
       const msg = removeLegacy
-        ? 'Xóa tệp cache cũ không mã hóa (.exif_map_ocr_cache.json) và dọn toàn bộ cache OCR hiện tại?'
-        : 'Xóa sạch toàn bộ cache OCR (trên RAM và tệp ocr_cache.enc trên đĩa nếu có)? Lưu ý: khóa trong Keychain/DPAPI vẫn được giữ lại cho lần bật sau.';
+        ? 'Xóa tệp cache cũ không mã hóa (.exif_map_ocr_cache.json) và xóa sạch toàn bộ dữ liệu OCR hiện tại?'
+        : 'Xóa sạch toàn bộ dữ liệu OCR (cache RAM, chữ OCR trong danh sách ảnh, dừng đợt OCR đang chạy và xóa tệp ocr_cache.enc trên đĩa)? Lưu ý: khóa trong Keychain/DPAPI vẫn giữ lại cho lần bật sau.';
       if (!window.confirm(msg)) return;
       try {
         const res = await apiFetch('/api/ocr/cache/clear', {
@@ -2652,13 +2702,36 @@
           showToast(data.error || 'Không thể xóa cache OCR.');
           return;
         }
+        // Dừng ngay polling & reset thanh tiến độ OCR trên UI
+        clearInterval(ocrPollTimer);
+        const progWrap = document.getElementById('ocrProgressWrap');
+        const progBar = document.getElementById('ocrProgressBar');
+        const progCount = document.getElementById('ocrProgressCount');
+        const progLabel = document.getElementById('ocrProgressLabel');
+        if (progWrap) progWrap.classList.add('hidden');
+        if (progBar) progBar.style.width = '0%';
+        if (progCount) progCount.textContent = '0/0';
+        if (progLabel) progLabel.textContent = 'Đang nhận diện chữ...';
+
+        // Xóa sạch ocrText khỏi state.photos trên trình duyệt và đồng bộ lại UI + modal chi tiết
+        state.photos = state.photos.map((p) => ({
+          ...p,
+          ocrText: null,
+          ocrStatus: 'pending'
+        }));
+        renderAll(false);
+        const detailModal = document.getElementById('detailModal');
+        if (detailModal && !detailModal.classList.contains('hidden') && state.activeId) {
+          openDetailModal(state.activeId);
+        }
+
         if (data.status) renderOcrCacheStatus(data.status);
         showOcrCacheNotice('clear', false);
         let toastText = removeLegacy && data.legacyRemoved
-          ? 'Đã xóa tệp cache cũ không mã hóa và dọn sạch cache OCR.'
-          : 'Đã xóa sạch toàn bộ cache OCR (khóa Keychain/DPAPI vẫn giữ lại an toàn).';
+          ? 'Đã xóa tệp cache cũ không mã hóa và dọn sạch toàn bộ dữ liệu OCR.'
+          : 'Đã xóa sạch toàn bộ dữ liệu OCR trên RAM, danh sách ảnh và ổ cứng (khóa Keychain/DPAPI vẫn giữ lại).';
         if (data.clearedWhileOcrRunning) {
-          toastText += ' Đợt OCR đang chạy sẽ không ghi ngược lại vào cache.';
+          toastText += ' Đợt OCR đang chạy đã được dừng ngay.';
         }
         showToast(toastText, 5200);
       } catch (_err) {
@@ -2723,6 +2796,7 @@
       });
       document.getElementById('ocrPersistToggle').addEventListener('change', handleToggleOcrPersist);
       document.getElementById('btnClearOcrCache').addEventListener('click', () => handleClearOcrCache(false));
+      document.getElementById('btnDeleteDiskLeftover').addEventListener('click', handleDeleteLeftoverDiskFile);
       document.getElementById('btnDeleteLegacyOcrCache').addEventListener('click', () => handleClearOcrCache(true));
       bindOcrCacheNoticeInteractions();
       refreshOcrCacheStatus();
