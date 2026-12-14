@@ -45,6 +45,7 @@ pub fn write_metadata_copy(src_path: &Path, patch: &MetadataPatch) -> Result<Pat
     }
 
     fs::copy(src_path, &dst_path).map_err(|e| format!("Không thể sao chép tệp ảnh gốc: {e}"))?;
+    restrict_private_file_permissions(&dst_path);
 
     // Đọc EXIF hiện có để giữ nguyên các thẻ không sửa (ống kính, ISO, tốc độ màn trập...)
     let mut metadata = Metadata::new_from_path(&dst_path).unwrap_or_else(|_| Metadata::new());
@@ -98,6 +99,7 @@ pub fn write_metadata_copy(src_path: &Path, patch: &MetadataPatch) -> Result<Pat
         let _ = fs::remove_file(&dst_path);
         return Err(format!("Lỗi ghi EXIF bằng little_exif: {err}"));
     }
+    restrict_private_file_permissions(&dst_path);
 
     Ok(dst_path)
 }
@@ -181,8 +183,58 @@ fn run_command_with_timeout(
     })
 }
 
+/// Giới hạn quyền thư mục đầu ra nhạy cảm về `0700` (chỉ chủ sở hữu truy cập) trên Unix.
+/// Bỏ qua lỗi mềm trên hệ thống tệp không hỗ trợ quyền POSIX (như ổ USB FAT32/exFAT).
+fn restrict_private_dir_permissions(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+/// Giới hạn quyền tệp đầu ra nhạy cảm về `0600` (chỉ chủ sở hữu đọc/ghi) trên Unix.
+/// Bỏ qua lỗi mềm trên hệ thống tệp không hỗ trợ quyền POSIX (như ổ USB FAT32/exFAT).
+pub fn restrict_private_file_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Ghi tệp mới với quyền riêng tư `0600` ngay từ lúc tạo trên Unix (tránh cửa sổ TOCTOU).
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)?;
+        restrict_private_file_permissions(path);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, bytes)
+    }
+}
+
 /// Tạo thư mục đầu ra (`exif_map_clean` / `exif_map_edited`) một cách an toàn:
-/// từ chối nếu thư mục đích là liên kết tượng trưng (symlink) để chống ghi đè ra ngoài ý muốn.
+/// từ chối nếu thư mục đích là liên kết tượng trưng (symlink) để chống ghi đè ra ngoài ý muốn,
+/// và áp dụng quyền riêng tư `0700` trên Unix.
 pub fn ensure_safe_output_dir(dir: &Path) -> Result<(), String> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
@@ -198,11 +250,29 @@ pub fn ensure_safe_output_dir(dir: &Path) -> Result<(), String> {
                     dir.display()
                 ));
             }
+            restrict_private_dir_permissions(dir);
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir)
-                .map_err(|err| format!("Không thể tạo thư mục đầu ra '{}': {err}", dir.display()))
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)
+                    .map_err(|err| {
+                        format!("Không thể tạo thư mục đầu ra '{}': {err}", dir.display())
+                    })?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(dir).map_err(|err| {
+                    format!("Không thể tạo thư mục đầu ra '{}': {err}", dir.display())
+                })?;
+            }
+            restrict_private_dir_permissions(dir);
+            Ok(())
         }
         Err(e) => Err(format!(
             "Không thể kiểm tra thư mục đầu ra '{}': {e}",
@@ -808,7 +878,7 @@ pub fn strip_metadata_copy(
             let bytes =
                 fs::read(src_path).map_err(|e| format!("Không thể đọc tệp ảnh JPEG gốc: {e}"))?;
             let cleaned = strip_jpeg_metadata(&bytes)?;
-            fs::write(&dst_path, cleaned)
+            write_private_file(&dst_path, &cleaned)
                 .map_err(|e| format!("Không thể ghi bản sao sạch JPEG: {e}"))?;
             StripResult {
                 path: dst_path.clone(),
@@ -820,7 +890,7 @@ pub fn strip_metadata_copy(
             let bytes =
                 fs::read(src_path).map_err(|e| format!("Không thể đọc tệp ảnh PNG gốc: {e}"))?;
             let cleaned = strip_png_metadata(&bytes)?;
-            fs::write(&dst_path, cleaned)
+            write_private_file(&dst_path, &cleaned)
                 .map_err(|e| format!("Không thể ghi bản sao sạch PNG: {e}"))?;
             StripResult {
                 path: dst_path.clone(),
@@ -831,6 +901,7 @@ pub fn strip_metadata_copy(
         "webp" => {
             fs::copy(src_path, &dst_path)
                 .map_err(|e| format!("Không thể sao chép tệp ảnh gốc: {e}"))?;
+            restrict_private_file_permissions(&dst_path);
             if try_strip_with_exiftool(&dst_path) {
                 StripResult {
                     path: dst_path.clone(),
@@ -847,7 +918,7 @@ pub fn strip_metadata_copy(
                         return Err(e);
                     }
                 };
-                fs::write(&dst_path, cleaned)
+                write_private_file(&dst_path, &cleaned)
                     .map_err(|e| format!("Không thể ghi bản sao sạch WebP: {e}"))?;
                 StripResult {
                     path: dst_path.clone(),
@@ -859,6 +930,7 @@ pub fn strip_metadata_copy(
         _ => {
             fs::copy(src_path, &dst_path)
                 .map_err(|e| format!("Không thể sao chép tệp ảnh gốc: {e}"))?;
+            restrict_private_file_permissions(&dst_path);
             if try_strip_with_exiftool(&dst_path) {
                 StripResult {
                     path: dst_path.clone(),
@@ -890,6 +962,7 @@ pub fn strip_metadata_copy(
         let _ = fs::remove_file(&result.path);
         return Err(err);
     }
+    restrict_private_file_permissions(&result.path);
 
     Ok(result)
 }
@@ -2052,6 +2125,7 @@ pub fn strip_video_metadata_copy(
                     let _ = fs::remove_file(&dst_path);
                     return Err(err);
                 }
+                restrict_private_file_permissions(&dst_path);
                 return Ok(StripResult {
                     path: dst_path,
                     method: "ffmpeg_lossless".to_string(),
@@ -2066,6 +2140,7 @@ pub fn strip_video_metadata_copy(
     if is_iso_bmff_ext(&ext) {
         fs::copy(src_path, &dst_path)
             .map_err(|e| format!("Không thể sao chép tệp video gốc: {e}"))?;
+        restrict_private_file_permissions(&dst_path);
         let report = match strip_mp4_file_lossless(&dst_path) {
             Ok(r) => r,
             Err(err) => {
@@ -2084,6 +2159,7 @@ pub fn strip_video_metadata_copy(
             let _ = fs::remove_file(&dst_path);
             return Err(err);
         }
+        restrict_private_file_permissions(&dst_path);
         return Ok(StripResult {
             path: dst_path,
             method: "lossless_mp4".to_string(),
@@ -2530,6 +2606,7 @@ pub fn censor_video_copy(
         }
     }
 
+    restrict_private_file_permissions(&dst_path);
     Ok(StripResult {
         path: dst_path,
         method: if strip_metadata {
@@ -3176,6 +3253,27 @@ exit 0
         let err = ensure_safe_output_dir(&link_path)
             .expect_err("Phải từ chối ghi vào thư mục đầu ra nếu là symlink");
         assert!(err.contains("symlink"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_output_dir_and_files_enforce_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("exif_map_perm_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let out_dir = dir.join("exif_map_clean");
+        ensure_safe_output_dir(&out_dir).expect("Phải tạo được thư mục đầu ra an toàn");
+        let dir_mode = fs::metadata(&out_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "Thư mục đầu ra phải có quyền 0700");
+
+        let out_file = out_dir.join("private_out.jpg");
+        write_private_file(&out_file, b"hello").expect("Phải ghi được tệp riêng tư");
+        let file_mode = fs::metadata(&out_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "Tệp đầu ra phải có quyền 0600");
 
         let _ = fs::remove_dir_all(&dir);
     }

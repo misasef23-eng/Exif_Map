@@ -9,11 +9,11 @@
 ## Tính năng chính
 
 * **Bản đồ tràn viền kiểu Apple Photos:** Hiển thị ảnh dưới dạng ghim vuông bo góc viền trắng có mũi nhọn; các ảnh gần nhau tự động gom cụm kèm bộ đếm số lượng ảnh và tách cụm mượt mà khi phóng to.
-* **Checklist đánh giá rủi ro trực quan 3 trạng thái (v0.7.8):** Hiển thị ngay trong bảng thao tác bên trái, cửa sổ chi tiết từng ảnh và công cụ Video — tự động đánh dấu **Xanh lá (`✓`)** cho tiêu chí đã xác minh đảm bảo, **Đỏ (`!`)** cho mục còn thiếu/rủi ro (đang bật bản đồ nền Esri, ảnh còn GPS, phát hiện/chưa quét OCR, tắt Re-encode, thiếu hoặc `exiftool < 12.24`, thiếu `ffmpeg`, còn tệp cache trên đĩa), và **Xám (`?`)** khi chưa xác minh được với server (không bao giờ tô xanh giả). Có nút **↻** để kiểm tra lại `exiftool`/`ffmpeg` ngay mà không cần khởi động lại server.
-* **Chế độ Bản đồ Ngoại tuyến 100% (v0.7.8):** Mặc định bản đồ nền tải ô bản đồ (tile) từ **Esri (`server.arcgisonline.com`)** (Esri thấy IP và vùng tọa độ đang xem). Có sẵn nút **Ngoại tuyến** ngay trên thanh bản đồ để tắt hoàn toàn việc gọi máy chủ bản đồ bên ngoài và chuyển sang lưới tọa độ cục bộ.
-* **OCR gốc hệ điều hành + Cache 2 chế độ an toàn riêng tư (v0.7.8):** Nhận diện chữ trong ảnh trực tiếp trên máy (macOS **Apple Vision `vi-VN` + `en-US`**, Windows **`Windows.Media.Ocr`**, Linux **Tesseract**):
+* **Checklist đánh giá rủi ro trực quan 3 trạng thái (v0.7.9):** Hiển thị ngay trong bảng thao tác bên trái, cửa sổ chi tiết từng ảnh và công cụ Video — tự động đánh dấu **Xanh lá (`✓`)** cho tiêu chí đã xác minh đảm bảo, **Đỏ (`!`)** cho mục còn thiếu/rủi ro (đang bật bản đồ nền Esri, ảnh còn GPS, phát hiện/chưa quét OCR, tắt Re-encode, thiếu hoặc `exiftool < 12.24`, thiếu `ffmpeg`, còn tệp cache trên đĩa), và **Xám (`?`)** khi chưa xác minh được với server (không bao giờ tô xanh giả). Có nút **↻** để kiểm tra lại `exiftool`/`ffmpeg` ngay mà không cần khởi động lại server.
+* **Mặc định Bản đồ Ngoại tuyến 100% — Zero-egress (v0.7.9):** Ngay khi mở ứng dụng, bản đồ chạy mặc định ở chế độ **Ngoại tuyến** (lưới tọa độ cục bộ, **0 kết nối ra internet** — không gửi IP hay vùng tọa độ tới Esri). Người dùng chỉ tải ô bản đồ từ Esri (`server.arcgisonline.com`) khi chủ động bấm **Bật bản đồ Esri** hoặc chọn lớp `Địa hình / Đường phố / Vệ tinh / Tối giản`.
+* **OCR gốc hệ điều hành + Nút Dừng mềm + Cache 2 chế độ an toàn riêng tư (v0.7.9):** Nhận diện chữ trong ảnh trực tiếp trên máy (macOS **Apple Vision `vi-VN` + `en-US`**, Windows **`Windows.Media.Ocr`**, Linux **Tesseract**):
   1. **Mặc định — Chỉ lưu trên RAM (Zero-disk):** Không ghi bất kỳ chữ nhạy cảm nào ra ổ cứng; tắt server là sạch 100%. *(Đánh đổi: mỗi lần mở lại sẽ phải chạy OCR lại từ đầu — với Apple Vision trên thư mục nhiều ảnh có thể mất vài phút; tích ô **Lưu cache OCR mã hóa** ngay dưới nút **OCR** trong bảng bên trái hoặc chạy với `--persist-ocr-cache` nếu muốn giữ lại).*
-  2. **Tùy chọn — Lưu đĩa mã hóa AEAD (`--persist-ocr-cache` hoặc bật ngay trên Web UI):** Mã hóa bằng **ChaCha20-Poly1305** (nonce ngẫu nhiên mới mỗi lần ghi, **lưu định kỳ mỗi 25 ảnh mới hoặc mỗi 5 giây** để vừa không mất tiến độ vừa tránh ghi đè quá dày trên thư mục lớn), lưu ở thư mục Cache chuẩn hệ điều hành (`~/Library/Caches/exif_map/ocr_cache.enc`, quyền `0700`/`0600`; đổi được bằng `EXIF_MAP_OCR_CACHE_DIR`). Khi tắt lưu đĩa sẽ hỏi xóa luôn tệp cũ trên ổ cứng (hoặc báo rõ nếu giữ lại); nút **Xóa cache** xóa sạch cả RAM, danh sách ảnh đang mở, dừng sau ảnh đang xử lý dở (kết quả dở dang bị hủy) và xóa tệp trên đĩa.
+  2. **Tùy chọn — Lưu đĩa mã hóa AEAD (`--persist-ocr-cache` hoặc bật ngay trên Web UI):** Mã hóa bằng **ChaCha20-Poly1305** (nonce ngẫu nhiên mới mỗi lần ghi, **lưu định kỳ mỗi 25 ảnh mới hoặc mỗi 5 giây** để vừa không mất tiến độ vừa tránh ghi đè quá dày trên thư mục lớn), lưu ở thư mục Cache chuẩn hệ điều hành (`~/Library/Caches/exif_map/ocr_cache.enc`, quyền `0700`/`0600`; đổi được bằng `EXIF_MAP_OCR_CACHE_DIR`). Khi tắt lưu đĩa sẽ hỏi xóa luôn tệp cũ trên ổ cứng (hoặc báo rõ nếu giữ lại); nút **Dừng** (`POST /api/ocr/stop`) cho phép dừng mềm tác vụ OCR đang chạy mà **vẫn giữ nguyên** các ảnh đã nhận diện và cache; còn nút **Xóa cache** xóa sạch cả RAM, danh sách ảnh đang mở, dừng sau ảnh đang xử lý dở (kết quả dở dang bị hủy) và xóa tệp trên đĩa.
 * **Tìm kiếm nội dung chữ trong ảnh (hỗ trợ không dấu tiếng Việt):** Nhập `"nội dung A"` hoặc `"noi dung a"` vào ô tìm kiếm để lọc ngay những ảnh chứa chữ tương ứng và cập nhật đồng bộ các ghim trên bản đồ.
 * **Không sửa file gốc (Non-destructive):** Ngăn kéo kính mờ thu gọn được ở cạnh trái hỗ trợ xem dạng lưới/danh sách, lọc theo trạng thái GPS (`Tất cả`, `Có GPS`, `Không GPS`, `Đã chọn`, `Có chữ OCR`), lọc theo mẫu máy ảnh và sắp xếp theo thời gian chụp. Không bao giờ sửa đổi, di chuyển hay xóa tệp ảnh/video gốc.
 * **Kéo thả trực tiếp:** Kéo thả từng ảnh hoặc cả thư mục (bao gồm thư mục con) vào ngăn kéo hoặc thả thẳng lên bất kỳ vị trí nào trên bản đồ.
@@ -33,7 +33,7 @@
 * **Đặt tên tệp tùy chỉnh, Copy ảnh kèm EXIF & Che mờ Pixel (Mosaic):** Đặt tên tệp tùy ý trước khi tải/lưu bản sao, sao chép tệp ảnh giữ nguyên 100% EXIF vào clipboard hệ điều hành (macOS/Windows/Linux) và vẽ hiệu ứng che mờ ô vuông (cọ tự do hoặc khung chữ nhật, chỉnh kích thước ô pixel, hoàn tác, tùy chọn giữ/xóa EXIF).
 * **Xuất chuẩn GeoJSON (RFC 7946):** Xem trước mã JSON, sao chép nhanh hoặc tải tệp `exif_map.geojson` theo đúng thứ tự tọa độ `[kinh_độ, vĩ_độ]` (kèm `độ_cao` và `ocr_text` nếu có).
 
-## Lưu ý đóng gói & biên dịch (v0.7.8)
+## Lưu ý đóng gói & biên dịch (v0.7.9)
 
 * Tên package trong `Cargo.toml` đã chuẩn hóa theo quy ước Rust thành `exif_map`, nên file biên dịch bản release sẽ là `target/release/exif_map` (thay vì `Exif_Map`).
 * Khi đẩy dự án lên Git, nên dùng `git` trên terminal (tránh dùng nút *Add files via upload* trên web GitHub vì Finder trên macOS mặc định ẩn tệp chấm `.gitignore`), chạy `cargo test` để tạo `Cargo.lock` và **commit kèm cả `.gitignore` lẫn `Cargo.lock`** để đảm bảo build tái lập và không đẩy nhầm `target/` hay ảnh bản sao.
@@ -55,7 +55,7 @@ Exif_Map/
 ├── .gitignore        # Chặn commit nhầm cache OCR, /target và thư mục bản sao đầu ra
 ├── .github/workflows/ci.yml  # GitHub Actions 3 HĐH (Ubuntu, macOS, Windows) chạy cargo check, clippy & cargo test
 ├── LICENSE           # Giấy phép mã nguồn mở MIT
-├── Cargo.toml        # Khai báo package exif_map (v0.7.8, binary release: target/release/exif_map) và các crate phụ thuộc
+├── Cargo.toml        # Khai báo package exif_map (v0.7.9, binary release: target/release/exif_map) và các crate phụ thuộc
 ├── README.md         # Tài liệu hướng dẫn chi tiết
 ├── assets/
 │   ├── demo.jpg              # Ảnh minh họa giao diện bản đồ tổng quan Exif_Map
@@ -109,10 +109,11 @@ cargo test
 
 | Method | Endpoint | Mô tả |
 | :--- | :--- | :--- |
-| `GET` | `/` | Trả về giao diện Web UI (`web/index.html`). |
-| `POST` | `/api/scan` | Nhận JSON `{ "folder": "/duong/dan" }`, quét EXIF (không sửa file gốc), nạp OCR từ cache và trả header `X-Exif-Map-Exiftool`. |
-| `POST` | `/api/ocr/start` | Khởi chạy tác vụ nền quét OCR hệ điều hành cho toàn bộ ảnh chưa có trong cache (tự lưu định kỳ mỗi 25 ảnh hoặc 5 giây khi bật lưu đĩa mã hóa). |
-| `GET` | `/api/ocr/status` | Trả về tiến độ quét OCR (`done`, `total`, `fromCache`, `errors`) kèm danh sách ảnh đã cập nhật `ocrText`. |
+| `GET` | `/` | Trả về giao diện Web UI (`web/index.html`) và cấp cookie phiên media `exif_map_session` (`HttpOnly; SameSite=Strict; Path=/api/`). |
+| `POST` | `/api/scan` | Nhận JSON `{ "folder": "/duong/dan" }`, quét EXIF có giới hạn tài nguyên (chống quá tải RAM/CPU, không sửa file gốc), nạp OCR từ cache và trả header `X-Exif-Map-Exiftool`, `X-Exif-Map-Scan-Truncated`, `X-Exif-Map-Scan-Max-Files`, `X-Exif-Map-Scan-Skipped-Oversize`. |
+| `POST` | `/api/ocr/start` | Khởi chạy tác vụ nền quét OCR hệ điều hành tuần tự từng ảnh (tự lưu định kỳ mỗi 25 ảnh hoặc 5 giây khi bật lưu đĩa mã hóa). |
+| `POST` | `/api/ocr/stop` | Dừng mềm tác vụ OCR đang chạy sau ảnh hiện tại mà **không** xóa các kết quả đã nhận diện hay cache RAM/đĩa. |
+| `GET` | `/api/ocr/status` | Trả về tiến độ quét OCR (`running`, `stopped`, `done`, `total`, `fromCache`, `errors`) kèm danh sách ảnh đã cập nhật `ocrText`. |
 | `GET` | `/api/capabilities` | Trả về trạng thái công cụ hệ thống (`exiftoolAvailable`, `ffmpegAvailable`, `exiftoolWarning`, `os`, `localOnly`) — yêu cầu `X-Exif-Map-Token`. |
 | `POST` | `/api/capabilities/refresh` | Làm mới ngay trạng thái `exiftool` (yêu cầu `>= 12.24`) và `ffmpeg` mà không cần khởi động lại server. |
 | `GET` | `/api/ocr/cache/status` | Trả về trạng thái chế độ cache OCR hiện tại (`memory` / `encrypted_disk`), số mục đã lưu, cờ `diskFileExists`, đường dẫn và phát hiện file cache cũ. |
@@ -120,18 +121,18 @@ cargo test
 | `POST` | `/api/ocr/cache/clear` | Xóa sạch cache OCR trên RAM, xóa `ocrText` trong danh sách ảnh, reset tiến độ, dừng sau ảnh đang xử lý dở và xóa `ocr_cache.enc` (tùy chọn `removeLegacy: true`). |
 | `GET` | `/api/search?q=...` | Tìm kiếm ảnh theo tên, máy ảnh hoặc chữ OCR (hỗ trợ tiếng Việt không dấu). |
 | `GET` | `/api/photos` | Trả về danh sách ảnh trong phiên hiện tại. |
-| `GET` | `/api/photo/{id}` | Trả về nội dung tệp ảnh theo `id` đã lập chỉ mục (chặn truy cập đường dẫn tùy ý). |
+| `GET` | `/api/photo/{id}` | Trả về nội dung tệp ảnh theo `id` đã lập chỉ mục — yêu cầu cookie phiên `exif_map_session` (`HttpOnly; SameSite=Strict`) hoặc `X-Exif-Map-Token`. |
 | `POST` | `/api/photo/{id}/metadata` | Ghi EXIF mới (GPS, độ cao, timeline, Make/Model, tùy chọn `outputName`) bằng `little_exif` vào bản sao mới trong `exif_map_edited/` (không sửa file gốc). |
 | `POST` | `/api/photo/{id}/strip?filename=...` | Xóa sạch EXIF của 1 ảnh (ưu tiên `exiftool -all=`, fallback lossless JPEG/PNG/WebP hoặc `little_exif` kèm cảnh báo) và lưu bản sao vào `exif_map_clean/`. |
 | `POST` | `/api/photos/strip-batch` | Nhận JSON `{ "ids": [...] }`, xóa sạch EXIF hàng loạt vào `exif_map_clean/` và trả về số lượng cảnh báo nếu có. |
-| `GET` | `/api/photo/{id}/download?filename=...` | Tải tệp ảnh về máy (hỗ trợ đặt tên tệp tùy chỉnh qua tham số `filename`). |
+| `GET` | `/api/photo/{id}/download?filename=...` | Tải tệp ảnh về máy theo luồng (streaming + RFC 5987, yêu cầu cookie phiên hoặc `X-Exif-Map-Token`). |
 | `POST` | `/api/photo/{id}/copy-clipboard` | Sao chép trực tiếp tệp ảnh (giữ nguyên 100% EXIF/GPS) vào clipboard hệ điều hành để dán nhanh bằng `Cmd+V` / `Ctrl+V`. |
 | `POST` | `/api/clipboard/copy-file?filename=...` | Nhận bytes ảnh nguyên bản từ trình duyệt và sao chép tệp vào clipboard hệ điều hành giữ nguyên 100% metadata. |
 | `GET` | `/api/geojson` | Xuất toàn bộ ảnh có GPS trong phiên dưới dạng GeoJSON `FeatureCollection`. |
 | `POST` | `/api/video/inspect` | Nhận JSON `{ "path": "/duong/dan/clip.mov" }`, soi nhanh GPS, ngày quay, hộp metadata và track ẩn của video (không sửa file gốc). |
 | `POST` | `/api/video/censor` | Nhận JSON `{ "path", "regions", "stripMetadata", "customName" }`, dựng bộ lọc FFmpeg che mờ (Mosaic/Che đặc/Mờ mịn + nội suy Keyframe) xuất bản sao MP4 vào `exif_map_edited/` (giữ nguyên video gốc). |
 | `POST` | `/api/video/strip` | Nhận JSON `{ "path": "/duong/dan", "customName": "..." }`, xóa sạch metadata cho 1 video hoặc cả thư mục video (ưu tiên `ffmpeg` lossless, fallback thuần Rust MP4/MOV) và lưu bản sao vào `exif_map_clean/`. |
-| `GET` | `/api/video/{id}/download?filename=...` | Tải bản sao video sạch về máy. |
+| `GET` | `/api/video/{id}/download?filename=...` | Tải bản sao video sạch về máy theo luồng (yêu cầu cookie phiên hoặc `X-Exif-Map-Token`). |
 | `POST` | `/api/video/{id}/copy-clipboard` | Sao chép trực tiếp tệp video sạch vào clipboard hệ điều hành để dán nhanh bằng `Cmd+V` / `Ctrl+V`. |
 
 ## Ví dụ đầu ra GeoJSON
@@ -162,8 +163,10 @@ cargo test
 
 ## Lưu ý
 
-* **Bảo mật cục bộ, Bản chất Token & Không phụ thuộc CDN script:** Toàn bộ thư viện giao diện (`Tailwind CSS Play bundle`, `Leaflet 1.9.4`, `Lucide 0.460.0`) được đóng gói sẵn trong `web/vendor/` và nhúng trực tiếp vào binary Rust (không tải script/CSS/font từ CDN bên ngoài; riêng ô bản đồ nền mặc định tải từ Esri `server.arcgisonline.com` và có thể tắt hoàn toàn bằng nút **Ngoại tuyến**). Máy chủ chỉ bind `127.0.0.1`, áp dụng `Content-Security-Policy` kèm `nonce`, kiểm tra `Host` ngay từ trang `/` và kiểm tra `Origin`/`Sec-Fetch-Site` + `X-Exif-Map-Token` 256-bit cho mọi API ghi lẫn mọi API `GET` JSON nhạy cảm. **Lưu ý trung thực về phạm vi bảo vệ:** Token 256-bit giúp chống **CSRF và DNS rebinding từ trình duyệt web bên ngoài**, nhưng **không phải cơ chế xác thực chống tiến trình cục bộ hay tài khoản khác trên máy tính dùng chung** (bất kỳ tiến trình nào trên cùng máy kết nối được `127.0.0.1:3030` đều có thể đọc `/` để lấy token).
-* **Tệp tạm Clipboard & Xóa sạch khi tắt server:** Khi dùng chức năng **Copy ảnh** cho tệp kéo thả trên trình duyệt (`/api/clipboard/copy-file`), hệ điều hành cần một tệp tạm cục bộ để dán nguyên tệp ảnh kèm EXIF; phiên bản `v0.7.8` lưu vào thư mục ngẫu nhiên riêng từng phiên quyền `0700` (tệp `0600`), tự xóa tệp trước đó khi copy tệp mới, tự dọn thư mục cũ `exif_map_clipboard` lúc khởi động và xóa sạch toàn bộ khi tắt server (`Ctrl+C`).
+* **Bảo mật cục bộ, Xác thực 100% API & Ngoại tuyến mặc định (v0.7.9):** Toàn bộ thư viện giao diện (`Tailwind CSS Play bundle`, `Leaflet 1.9.4`, `Lucide 0.460.0`) được đóng gói sẵn trong `web/vendor/` và nhúng trực tiếp vào binary Rust, đồng thời bản đồ mở mặc định ở chế độ **Ngoại tuyến 100%** (0 kết nối ngoài cho tới khi người dùng chủ động bật bản đồ Esri). Máy chủ chỉ bind `127.0.0.1`, áp dụng `Content-Security-Policy` kèm `nonce`, kiểm tra `Host` ngay từ trang `/`, và **không còn bất kỳ ngoại lệ miễn xác thực nào dưới `/api/*`**: mọi API ghi và API JSON `GET` bắt buộc header `X-Exif-Map-Token` 256-bit, còn các route tải media trực tiếp (`/api/photo/{id}`, `.../download`) bắt buộc cookie phiên `exif_map_session` (`HttpOnly; SameSite=Strict; Path=/api/`, dùng khóa 256-bit riêng biệt do `/` cấp) hoặc `X-Exif-Map-Token` (chặn truy cập cross-site ngay cả khi trình duyệt không gửi `Sec-Fetch-Site`). **Lưu ý trung thực về phạm vi bảo vệ:** Token và cookie phiên giúp chống **CSRF và DNS rebinding từ trình duyệt web bên ngoài**, nhưng **không phải cơ chế xác thực chống tiến trình cục bộ hay tài khoản khác trên máy tính dùng chung** (bất kỳ tiến trình nào trên cùng máy kết nối được `127.0.0.1:3030` đều có thể đọc `/` để lấy phiên).
+* **Giới hạn tài nguyên quét thư mục (v0.7.9):** Để tránh treo CPU/RAM trên thư mục quá lớn, `/api/scan` và CLI áp dụng giới hạn mặc định: tối đa `10.000` ảnh (`EXIF_MAP_MAX_SCAN_FILES`), độ sâu thư mục `16` cấp (`EXIF_MAP_MAX_SCAN_DEPTH`), dung lượng tối đa mỗi ảnh `128 MiB` (`EXIF_MAP_MAX_IMAGE_BYTES`), và chặn chạy nhiều lệnh quét đè nhau cùng lúc (`429`). Khi chạm giới hạn, giao diện hiển thị cảnh báo rõ ràng thay vì âm thầm cắt bớt.
+* **Quyền riêng tư thư mục & tệp đầu ra `0700`/`0600` trên Unix (v0.7.9):** Thư mục đầu ra `exif_map_clean/` và `exif_map_edited/` được tạo với quyền `0700` (chống symlink), mọi tệp bản sao ảnh/video mới và tệp GeoJSON xuất từ CLI được siết quyền `0600` trên macOS/Linux (tự bỏ qua mềm nếu lưu lên ổ đĩa không hỗ trợ POSIX như FAT32/exFAT).
+* **Tệp tạm Clipboard & Xóa sạch khi tắt server:** Khi dùng chức năng **Copy ảnh** cho tệp kéo thả trên trình duyệt (`/api/clipboard/copy-file`), hệ điều hành cần một tệp tạm cục bộ để dán nguyên tệp ảnh kèm EXIF; ứng dụng lưu vào thư mục ngẫu nhiên riêng từng phiên quyền `0700` (tệp `0600`), tự xóa tệp trước đó khi copy tệp mới, tự dọn thư mục cũ `exif_map_clipboard` lúc khởi động và xóa sạch toàn bộ khi tắt server (`Ctrl+C`).
 * **Phiên bản `exiftool` tối thiểu & chống lặp thư mục đầu ra:** Ứng dụng chỉ chấp nhận `exiftool >= 12.24` (từ chối bản cũ có lỗ hổng RCE `CVE-2021-22204`), đặt giới hạn thời gian (timeout) cho mọi tiến trình ngoài (`exiftool`, `ffmpeg`, `ffprobe`, OCR), chống ghi qua symlink vào `exif_map_clean/` & `exif_map_edited/`, và tự động bỏ qua 2 thư mục đầu ra này khi quét lại ảnh.
 * **Mặc định Xóa tuyệt đối (Re-encode):** Tùy chọn **Xóa tuyệt đối (Re-encode)** được bật sẵn để vẽ lại pixel thuần (sạch 100% EXIF/XMP/IPTC/MakerNote cho ảnh nhạy cảm); bạn có thể bỏ tích nếu muốn xuất bản sao lossless không nén lại.
 * **An toàn dữ liệu:** Ứng dụng không bao giờ sửa hay xóa ảnh/video gốc; mọi bản sửa metadata, xóa EXIF hay che mờ đều lưu sang bản sao mới trong `exif_map_edited/` hoặc `exif_map_clean/`.

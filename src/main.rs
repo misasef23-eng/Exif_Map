@@ -15,8 +15,9 @@ use exif::{Exif, In, Rational, Reader, Tag, Value};
 use ocr::{normalize_vi, OcrCache};
 use writer::{
     censor_video_copy, copy_file_to_clipboard, inspect_video_metadata, is_exiftool_available,
-    is_supported_video, strip_metadata_copy, strip_video_metadata_copy, write_metadata_copy,
-    MetadataPatch, VideoCensorRegion, VideoMetadataSummary,
+    is_supported_video, restrict_private_file_permissions, strip_metadata_copy,
+    strip_video_metadata_copy, write_metadata_copy, MetadataPatch, VideoCensorRegion,
+    VideoMetadataSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -37,6 +38,11 @@ const VENDOR_LEAFLET_JS: &str = include_str!("../web/vendor/leaflet.js");
 const VENDOR_LUCIDE_JS: &str = include_str!("../web/vendor/lucide.min.js");
 const TOKEN_PLACEHOLDER: &str = "__EXIF_MAP_TOKEN__";
 const CSP_NONCE_PLACEHOLDER: &str = "__EXIF_MAP_CSP_NONCE__";
+const MEDIA_SESSION_COOKIE_NAME: &str = "exif_map_session";
+// Giới hạn tài nguyên quét thư mục mặc định chống treo CPU/RAM trên thư mục quá lớn (đổi được qua biến môi trường).
+const DEFAULT_MAX_SCAN_FILES: usize = 10_000;
+const DEFAULT_MAX_SCAN_DEPTH: usize = 16;
+const DEFAULT_MAX_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
 // Cache OCR mặc định chỉ nằm trên RAM; khi bật lưu đĩa sẽ dùng ocr::default_encrypted_cache_path() (ChaCha20-Poly1305).
 const OCR_FLUSH_MAX_PENDING: usize = 25;
 const OCR_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
@@ -46,10 +52,59 @@ const SUPPORTED_EXTS: &[&str] = &[
     "jpg", "jpeg", "tif", "tiff", "heic", "heif", "png", "webp", "avif",
 ];
 
+#[derive(Clone, Copy, Debug)]
+struct ScanLimits {
+    max_files: usize,
+    max_depth: usize,
+    max_image_bytes: u64,
+}
+
+impl ScanLimits {
+    fn from_env() -> Self {
+        let max_files = env::var("EXIF_MAP_MAX_SCAN_FILES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_SCAN_FILES);
+        let max_depth = env::var("EXIF_MAP_MAX_SCAN_DEPTH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_SCAN_DEPTH);
+        let max_image_bytes = env::var("EXIF_MAP_MAX_IMAGE_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_IMAGE_BYTES);
+        Self {
+            max_files,
+            max_depth,
+            max_image_bytes,
+        }
+    }
+}
+
+struct CollectImagesOutcome {
+    paths: Vec<PathBuf>,
+    truncated: bool,
+    skipped_oversize: usize,
+}
+
+struct AtomicFlagResetGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for AtomicFlagResetGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Clone)]
 struct SecurityConfig {
     port: u16,
     token: String,
+    media_cookie_token: String,
     csp_nonce: String,
 }
 
@@ -68,6 +123,8 @@ struct AppState {
     ocr_cache: Arc<RwLock<OcrCache>>,
     ocr_persist_disk: Arc<AtomicBool>,
     ocr_cache_generation: Arc<AtomicU64>,
+    ocr_run_generation: Arc<AtomicU64>,
+    scan_in_progress: Arc<AtomicBool>,
     ocr_disk_lock: Arc<Mutex<()>>,
     ocr_cache_path: Option<PathBuf>,
     last_scanned_dir: Arc<RwLock<Option<PathBuf>>>,
@@ -83,6 +140,7 @@ impl AppState {
 
     fn new_with_ocr_persist(port: u16, token: String, persist_disk: bool) -> Self {
         let csp_nonce = generate_random_token();
+        let media_cookie_token = generate_random_token();
         let rand_suffix = &csp_nonce[..12.min(csp_nonce.len())];
         let clipboard_temp_dir =
             env::temp_dir().join(format!("exif_map_clip_{}_{}", process::id(), rand_suffix));
@@ -93,6 +151,8 @@ impl AppState {
             ocr_cache: Arc::new(RwLock::new(OcrCache::default())),
             ocr_persist_disk: Arc::new(AtomicBool::new(persist_disk)),
             ocr_cache_generation: Arc::new(AtomicU64::new(0)),
+            ocr_run_generation: Arc::new(AtomicU64::new(0)),
+            scan_in_progress: Arc::new(AtomicBool::new(false)),
             ocr_disk_lock: Arc::new(Mutex::new(())),
             ocr_cache_path: None,
             last_scanned_dir: Arc::new(RwLock::new(None)),
@@ -100,6 +160,7 @@ impl AppState {
             security: SecurityConfig {
                 port,
                 token,
+                media_cookie_token,
                 csp_nonce,
             },
         }
@@ -172,6 +233,7 @@ fn flush_ocr_entries_if_generation_matches(
 #[serde(rename_all = "camelCase")]
 struct OcrProgress {
     running: bool,
+    stopped: bool,
     done: usize,
     total: usize,
     from_cache: usize,
@@ -329,8 +391,8 @@ async fn root_host_check_middleware(
     next.run(req).await
 }
 
-/// Kiểm tra xem route GET có trả dữ liệu JSON/metadata nhạy cảm (cần bắt buộc X-Exif-Map-Token) hay không.
-/// Ngoại lệ duy nhất là các tài nguyên media tải trực tiếp bởi thẻ `<img>` hoặc `<a download>` của trình duyệt.
+/// Nhận diện các route media tải trực tiếp bởi thẻ `<img>` hoặc `<a download>` của trình duyệt.
+/// Từ v0.7.9 KHÔNG còn miễn xác thực: các route này bắt buộc có `X-Exif-Map-Token` HOẶC cookie phiên `HttpOnly; SameSite=Strict`.
 fn is_media_direct_get(path: &str) -> bool {
     if let Some(rest) = path.strip_prefix("/api/photo/") {
         return !rest.is_empty() && (!rest.contains('/') || rest.ends_with("/download"));
@@ -341,10 +403,30 @@ fn is_media_direct_get(path: &str) -> bool {
     false
 }
 
-/// Middleware bảo vệ toàn bộ route `/api/*`:
+/// Trích xuất giá trị cookie theo tên chính xác từ các header `Cookie` của yêu cầu HTTP.
+fn extract_cookie_value<'a>(req: &'a Request, cookie_name: &str) -> Option<&'a str> {
+    for header_val in req.headers().get_all(header::COOKIE) {
+        let Ok(raw) = header_val.to_str() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            let Some((k, v)) = part.trim().split_once('=') else {
+                continue;
+            };
+            if k.trim() == cookie_name {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+/// Middleware bảo vệ toàn bộ route `/api/*` (100% có xác thực phiên, không còn ngoại lệ mở):
 /// a) Kiểm tra Host (chống DNS rebinding).
 /// b) Kiểm tra Origin & Sec-Fetch-Site: cross-site (chống CSRF).
-/// c) Kiểm tra X-Exif-Map-Token constant-time cho mọi phương thức ghi VÀ mọi GET JSON nhạy cảm.
+/// c) Mọi API ghi và mọi API JSON GET bắt buộc `X-Exif-Map-Token` (constant-time);
+///    riêng GET/HEAD tài nguyên media (`/api/photo/{id}`, `.../download`) chấp nhận `X-Exif-Map-Token`
+///    HOẶC cookie phiên `exif_map_session` (`HttpOnly; SameSite=Strict; Path=/api/`) do `/` cấp.
 /// d) Gắn X-Content-Type-Options: nosniff và Cache-Control: no-store.
 async fn api_security_middleware(
     State(sec): State<SecurityConfig>,
@@ -400,26 +482,41 @@ async fn api_security_middleware(
         }
     }
 
-    let needs_token = matches!(
-        *req.method(),
-        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
-    ) || (*req.method() == Method::GET && !is_media_direct_get(req.uri().path()));
+    let has_valid_header_token = req
+        .headers()
+        .get("x-exif-map-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|provided| constant_time_eq(provided.as_bytes(), sec.token.as_bytes()))
+        .unwrap_or(false);
 
-    if needs_token {
-        let provided = req
-            .headers()
-            .get("x-exif-map-token")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !constant_time_eq(provided.as_bytes(), sec.token.as_bytes()) {
+    let is_direct_media_read = matches!(*req.method(), Method::GET | Method::HEAD)
+        && is_media_direct_get(req.uri().path());
+
+    if is_direct_media_read {
+        let has_valid_media_cookie = extract_cookie_value(&req, MEDIA_SESSION_COOKIE_NAME)
+            .map(|cookie_val| {
+                constant_time_eq(cookie_val.as_bytes(), sec.media_cookie_token.as_bytes())
+            })
+            .unwrap_or(false);
+        if !has_valid_header_token && !has_valid_media_cookie {
             return apply_api_security_headers(
                 (
                     StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({ "error": "Thiếu hoặc sai token bảo mật X-Exif-Map-Token." })),
+                    Json(serde_json::json!({
+                        "error": "Thiếu hoặc sai phiên xác thực media (X-Exif-Map-Token hoặc cookie phiên)."
+                    })),
                 )
                     .into_response(),
             );
         }
+    } else if !has_valid_header_token {
+        return apply_api_security_headers(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "Thiếu hoặc sai token bảo mật X-Exif-Map-Token." })),
+            )
+                .into_response(),
+        );
     }
 
     let resp = next.run(req).await;
@@ -445,6 +542,7 @@ fn build_router(state: AppState) -> Router {
             post(api_copy_uploaded_to_clipboard).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route("/api/ocr/start", post(api_start_ocr))
+        .route("/api/ocr/stop", post(api_stop_ocr))
         .route("/api/ocr/status", get(api_ocr_status))
         .route("/api/capabilities", get(api_capabilities))
         .route("/api/capabilities/refresh", post(api_refresh_capabilities))
@@ -678,11 +776,16 @@ async fn serve_index(State(state): State<AppState>) -> impl IntoResponse {
     let csp = format!(
         "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://server.arcgisonline.com; media-src 'self' blob: data:; connect-src 'self' blob: data:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     );
+    let session_cookie = format!(
+        "{MEDIA_SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/api/",
+        state.security.media_cookie_token
+    );
     (
         [
             (header::CACHE_CONTROL, "no-store".to_string()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (header::CONTENT_SECURITY_POLICY, csp),
+            (header::SET_COOKIE, session_cookie),
         ],
         Html(rendered),
     )
@@ -745,14 +848,39 @@ async fn api_scan_folder(
             .into_response();
     }
 
+    if state
+        .scan_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "Đang có tiến trình quét thư mục khác chạy song song, vui lòng đợi hoàn tất."
+            })),
+        )
+            .into_response();
+    }
+    let _scan_guard = AtomicFlagResetGuard {
+        flag: state.scan_in_progress.clone(),
+    };
+
+    let limits = ScanLimits::from_env();
     let raw_owned = raw.to_string();
     let cache_snapshot = state
         .ocr_cache
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
+    struct ScanTaskResult {
+        indexed: Vec<IndexedPhoto>,
+        exiftool_ok: bool,
+        scanned_dir: PathBuf,
+        truncated: bool,
+        skipped_oversize: usize,
+    }
     let scan_task = tokio::task::spawn_blocking(
-        move || -> Result<(Vec<IndexedPhoto>, bool, PathBuf), String> {
+        move || -> Result<ScanTaskResult, String> {
             let canonical = fs::canonicalize(&raw_owned)
                 .map_err(|_| "Không tìm thấy đường dẫn thư mục hoặc tệp ảnh.".to_string())?;
 
@@ -770,10 +898,10 @@ async fn api_scan_folder(
             };
 
             let cache = cache_snapshot;
-            let paths = collect_image_paths(&canonical);
-            let mut indexed = Vec::with_capacity(paths.len());
+            let outcome = collect_image_paths_with_limits(&canonical, limits);
+            let mut indexed = Vec::with_capacity(outcome.paths.len());
 
-            for (idx, path) in paths.into_iter().enumerate() {
+            for (idx, path) in outcome.paths.into_iter().enumerate() {
                 let id = format!("local-{idx}");
                 let mut record = read_photo_record(&id, &path);
                 if let Some(cached_text) = cache.get_valid(&path) {
@@ -792,12 +920,24 @@ async fn api_scan_folder(
             }
 
             let exiftool_ok = is_exiftool_available();
-            Ok((indexed, exiftool_ok, scanned_dir))
+            Ok(ScanTaskResult {
+                indexed,
+                exiftool_ok,
+                scanned_dir,
+                truncated: outcome.truncated,
+                skipped_oversize: outcome.skipped_oversize,
+            })
         },
     )
     .await;
 
-    let (indexed, exiftool_ok, scanned_dir) = match scan_task {
+    let ScanTaskResult {
+        indexed,
+        exiftool_ok,
+        scanned_dir,
+        truncated: scan_truncated,
+        skipped_oversize,
+    } = match scan_task {
         Ok(Ok(res)) => res,
         Ok(Err(err)) => {
             return (
@@ -815,6 +955,9 @@ async fn api_scan_folder(
         }
     };
 
+    // Dừng mềm mọi đợt OCR cũ đang chạy (nếu có) trước khi thay danh sách ảnh mới (không xóa cache)
+    state.ocr_run_generation.fetch_add(1, Ordering::AcqRel);
+
     let records: Vec<PhotoRecord> = indexed.iter().map(|p| p.record.clone()).collect();
     if let Ok(mut dir_guard) = state.last_scanned_dir.write() {
         *dir_guard = Some(scanned_dir);
@@ -826,6 +969,7 @@ async fn api_scan_folder(
         let cached_count = records.iter().filter(|r| r.ocr_status == "cached").count();
         *prog = OcrProgress {
             running: false,
+            stopped: false,
             done: cached_count,
             total: records.len(),
             from_cache: cached_count,
@@ -834,11 +978,30 @@ async fn api_scan_folder(
     }
 
     let has_exiftool = if exiftool_ok { "true" } else { "false" };
+    let truncated_str = if scan_truncated { "true" } else { "false" };
+    let max_files_hdr = HeaderValue::from_str(&limits.max_files.to_string())
+        .unwrap_or_else(|_| HeaderValue::from_static("10000"));
+    let skipped_oversize_hdr = HeaderValue::from_str(&skipped_oversize.to_string())
+        .unwrap_or_else(|_| HeaderValue::from_static("0"));
     (
-        [(
-            HeaderName::from_static("x-exif-map-exiftool"),
-            HeaderValue::from_static(has_exiftool),
-        )],
+        [
+            (
+                HeaderName::from_static("x-exif-map-exiftool"),
+                HeaderValue::from_static(has_exiftool),
+            ),
+            (
+                HeaderName::from_static("x-exif-map-scan-truncated"),
+                HeaderValue::from_static(truncated_str),
+            ),
+            (
+                HeaderName::from_static("x-exif-map-scan-max-files"),
+                max_files_hdr,
+            ),
+            (
+                HeaderName::from_static("x-exif-map-scan-skipped-oversize"),
+                skipped_oversize_hdr,
+            ),
+        ],
         Json(records),
     )
         .into_response()
@@ -1335,7 +1498,7 @@ async fn api_copy_video_to_clipboard(
 async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
     // Khóa atomic ocr_progress.write() suốt bước kiểm tra -> chiếm quyền chạy để loại bỏ TOCTOU khi 2 request đến cùng lúc.
     // (Thứ tự lock luôn giữ ocr_progress -> photos.read() chỉ tại đây; mọi chỗ khác đều đã thả photos trước khi chạm ocr_progress nên không deadlock.)
-    let (jobs, start_gen) = {
+    let (jobs, start_gen, start_run_gen) = {
         let mut prog = match state.ocr_progress.write() {
             Ok(g) => g,
             Err(_) => {
@@ -1361,6 +1524,7 @@ async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
         let total = jobs.len();
         *prog = OcrProgress {
             running: total > 0,
+            stopped: false,
             done: 0,
             total,
             from_cache: 0,
@@ -1369,8 +1533,9 @@ async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
         if total == 0 {
             return (StatusCode::OK, Json(prog.clone())).into_response();
         }
-        let gen = state.ocr_cache_generation.load(Ordering::Acquire);
-        (jobs, gen)
+        let cache_gen = state.ocr_cache_generation.load(Ordering::Acquire);
+        let run_gen = state.ocr_run_generation.load(Ordering::Acquire);
+        (jobs, cache_gen, run_gen)
     };
 
     let bg_state = state.clone();
@@ -1383,12 +1548,19 @@ async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
         let mut pending_entries: Vec<(PathBuf, String)> = Vec::new();
         let mut last_flush = Instant::now();
         let mut cancelled = false;
+        let mut preserve_cache_on_stop = false;
 
         for (id, path) in jobs {
-            // Nếu người dùng đã bấm "Xóa cache", dừng ngay vòng lặp — không tốn CPU và không bơm chữ mới vào RAM
+            // Nếu người dùng đã bấm "Xóa cache", dừng ngay và hủy mọi kết quả chờ lưu
             if bg_state.ocr_cache_generation.load(Ordering::Acquire) != start_gen {
                 pending_entries.clear();
                 cancelled = true;
+                break;
+            }
+            // Nếu người dùng bấm "Dừng OCR" (hoặc quét thư mục mới), dừng mềm và vẫn giữ lại kết quả đã quét vào cache
+            if bg_state.ocr_run_generation.load(Ordering::Acquire) != start_run_gen {
+                cancelled = true;
+                preserve_cache_on_stop = true;
                 break;
             }
 
@@ -1422,6 +1594,11 @@ async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
                     cancelled = true;
                     break;
                 }
+                if bg_state.ocr_run_generation.load(Ordering::Acquire) != start_run_gen {
+                    cancelled = true;
+                    preserve_cache_on_stop = true;
+                    break;
+                }
                 if let Some(item) = photos.iter_mut().find(|p| p.id == id) {
                     if !had_error {
                         item.record.ocr_text = text_opt;
@@ -1434,6 +1611,11 @@ async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
                 if bg_state.ocr_cache_generation.load(Ordering::Acquire) != start_gen {
                     pending_entries.clear();
                     cancelled = true;
+                    break;
+                }
+                if bg_state.ocr_run_generation.load(Ordering::Acquire) != start_run_gen {
+                    cancelled = true;
+                    preserve_cache_on_stop = true;
                     break;
                 }
                 prog.done += 1;
@@ -1462,7 +1644,7 @@ async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
             }
         }
 
-        if !cancelled && !pending_entries.is_empty() {
+        if (!cancelled || preserve_cache_on_stop) && !pending_entries.is_empty() {
             let _ = flush_ocr_entries_if_generation_matches(
                 &bg_state,
                 start_gen,
@@ -1470,10 +1652,12 @@ async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
             );
         }
 
-        // Chỉ tắt cờ running nếu thế hệ chưa đổi (tránh ghi đè đợt OCR mới nếu người dùng vừa xóa rồi chạy lại)
+        // Chỉ tắt cờ running nếu cả 2 thế hệ chưa đổi (tránh ghi đè đợt OCR mới)
         if !cancelled {
             if let Ok(mut prog) = bg_state.ocr_progress.write() {
-                if bg_state.ocr_cache_generation.load(Ordering::Acquire) == start_gen {
+                if bg_state.ocr_cache_generation.load(Ordering::Acquire) == start_gen
+                    && bg_state.ocr_run_generation.load(Ordering::Acquire) == start_run_gen
+                {
                     prog.running = false;
                 }
             }
@@ -1486,6 +1670,34 @@ async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
         .map(|g| g.clone())
         .unwrap_or_default();
     (StatusCode::ACCEPTED, Json(current)).into_response()
+}
+
+/// Dừng mềm tác vụ OCR đang chạy mà KHÔNG xóa các kết quả OCR đã nhận diện hay cache RAM/đĩa.
+async fn api_stop_ocr(State(state): State<AppState>) -> impl IntoResponse {
+    state.ocr_run_generation.fetch_add(1, Ordering::AcqRel);
+    let (was_running, snapshot) = match state.ocr_progress.write() {
+        Ok(mut prog) => {
+            let was_running = prog.running;
+            prog.running = false;
+            if was_running {
+                prog.stopped = true;
+            }
+            (was_running, prog.clone())
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Lỗi khóa trạng thái OCR." })),
+            )
+                .into_response();
+        }
+    };
+
+    Json(serde_json::json!({
+        "stopped": was_running,
+        "progress": snapshot
+    }))
+    .into_response()
 }
 
 async fn api_ocr_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -1706,8 +1918,9 @@ async fn api_ocr_cache_clear(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
 
-            // Tăng thế hệ trước khi xóa để dừng ngay mọi đợt OCR đang chạy song song
+            // Tăng cả 2 thế hệ trước khi xóa để dừng ngay mọi đợt OCR đang chạy song song
             st.ocr_cache_generation.fetch_add(1, Ordering::AcqRel);
+            st.ocr_run_generation.fetch_add(1, Ordering::AcqRel);
             let ocr_was_running = st.ocr_progress.read().map(|p| p.running).unwrap_or(false);
 
             // 1. Xóa sạch cache dedup trên RAM
@@ -2364,7 +2577,22 @@ fn run_cli(
     let mut last_flush = Instant::now();
     let needle = ocr_query.as_deref().map(normalize_vi);
 
-    let image_paths = collect_image_paths(input_path);
+    let limits = ScanLimits::from_env();
+    let scan_outcome = collect_image_paths_with_limits(input_path, limits);
+    if scan_outcome.truncated {
+        eprintln!(
+            "⚠️ Đạt giới hạn quét tối đa {} ảnh (EXIF_MAP_MAX_SCAN_FILES). Một số ảnh còn lại chưa được quét.",
+            limits.max_files
+        );
+    }
+    if scan_outcome.skipped_oversize > 0 {
+        eprintln!(
+            "⚠️ Đã bỏ qua {} tệp vượt ngưỡng dung lượng {} MB (EXIF_MAP_MAX_IMAGE_BYTES).",
+            scan_outcome.skipped_oversize,
+            limits.max_image_bytes / (1024 * 1024)
+        );
+    }
+    let image_paths = scan_outcome.paths;
     let total_files = image_paths.len();
     let mut features = Vec::new();
     let mut skipped = 0usize;
@@ -2425,6 +2653,7 @@ fn run_cli(
     let json = serde_json::to_string_pretty(&collection).expect("Lỗi serialize GeoJSON");
     if let Some(output_path) = output_arg {
         fs::write(output_path, &json).expect("Lỗi ghi tệp GeoJSON");
+        restrict_private_file_permissions(Path::new(output_path));
         eprintln!(
             "Đã xuất {} điểm GPS vào '{}' (quét {} ảnh, bỏ qua {} ảnh).",
             collection.features.len(),
@@ -2467,12 +2696,34 @@ fn record_to_feature(rec: &PhotoRecord) -> Option<Feature> {
     })
 }
 
+#[allow(dead_code)]
 fn collect_image_paths(input: &Path) -> Vec<PathBuf> {
+    collect_image_paths_with_limits(input, ScanLimits::from_env()).paths
+}
+
+fn collect_image_paths_with_limits(input: &Path, limits: ScanLimits) -> CollectImagesOutcome {
     if input.is_file() {
-        return vec![input.to_path_buf()];
+        let size = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+        if size > limits.max_image_bytes {
+            return CollectImagesOutcome {
+                paths: Vec::new(),
+                truncated: false,
+                skipped_oversize: 1,
+            };
+        }
+        return CollectImagesOutcome {
+            paths: vec![input.to_path_buf()],
+            truncated: false,
+            skipped_oversize: 0,
+        };
     }
 
-    WalkDir::new(input)
+    let mut paths = Vec::new();
+    let mut truncated = false;
+    let mut skipped_oversize = 0usize;
+
+    let walker = WalkDir::new(input)
+        .max_depth(limits.max_depth)
         .into_iter()
         .filter_entry(|e| {
             if e.depth() > 0 && e.file_type().is_dir() {
@@ -2485,12 +2736,33 @@ fn collect_image_paths(input: &Path) -> Vec<PathBuf> {
                 }
             }
             true
-        })
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_file())
-        .map(|e| e.into_path())
-        .filter(|p| is_supported_image(p))
-        .collect()
+        });
+
+    for entry in walker.filter_map(Result::ok) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.into_path();
+        if !is_supported_image(&path) {
+            continue;
+        }
+        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if size > limits.max_image_bytes {
+            skipped_oversize += 1;
+            continue;
+        }
+        if paths.len() >= limits.max_files {
+            truncated = true;
+            break;
+        }
+        paths.push(path);
+    }
+
+    CollectImagesOutcome {
+        paths,
+        truncated,
+        skipped_oversize,
+    }
 }
 
 fn is_supported_image(path: &Path) -> bool {
@@ -2699,11 +2971,11 @@ mod tests {
             stream
                 .write_all(raw_req.as_bytes())
                 .expect("Không thể gửi request");
-            let mut resp = String::new();
+            let mut resp = Vec::new();
             stream
-                .read_to_string(&mut resp)
+                .read_to_end(&mut resp)
                 .expect("Không thể đọc response");
-            resp
+            String::from_utf8_lossy(&resp).into_owned()
         })
         .await
         .expect("Lỗi task TCP test")
@@ -3283,6 +3555,224 @@ mod tests {
             })
         );
         assert_eq!(parse_launch_args(&to_vec(&["--help"])), Ok(LaunchMode::Help));
+    }
+
+    #[tokio::test]
+    async fn test_media_endpoints_require_session_cookie_or_token() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = generate_random_token();
+        let state = AppState::new(port, token.clone());
+        let media_cookie = state.security.media_cookie_token.clone();
+
+        let tmp_dir = env::temp_dir().join(format!("exif_map_media_auth_{}", next_unique_id("m")));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let img_path = tmp_dir.join("sample.jpg");
+        fs::write(&img_path, b"FAKE_JPEG_TEST_BYTES").unwrap();
+
+        if let Ok(mut photos) = state.photos.write() {
+            photos.push(IndexedPhoto {
+                id: "media-0".to_string(),
+                disk_path: img_path.clone(),
+                record: PhotoRecord {
+                    id: "media-0".to_string(),
+                    filename: "sample.jpg".to_string(),
+                    path: "sample.jpg".to_string(),
+                    size_bytes: 20,
+                    thumb_url: "/api/photo/media-0".to_string(),
+                    lat: None,
+                    lon: None,
+                    altitude: None,
+                    datetime: None,
+                    camera_make: None,
+                    camera_model: None,
+                    focal_length: None,
+                    f_number: None,
+                    iso: None,
+                    ocr_text: None,
+                    ocr_status: "pending".to_string(),
+                },
+            });
+        }
+
+        let app = build_router(state);
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. GET / phải cấp cookie phiên HttpOnly; SameSite=Strict; Path=/api/
+        let r_index = send_raw_http(
+            port,
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_index.starts_with("HTTP/1.1 200"));
+        let r_index_lc = r_index.to_ascii_lowercase();
+        assert!(r_index_lc.contains("set-cookie: exif_map_session="));
+        assert!(r_index_lc.contains("httponly"));
+        assert!(r_index_lc.contains("samesite=strict"));
+        assert!(r_index_lc.contains("path=/api/"));
+
+        // 2. GET /api/photo/media-0 không có cookie lẫn token -> 401 (đã bỏ ngoại lệ mở)
+        let r_no_auth = send_raw_http(
+            port,
+            format!("GET /api/photo/media-0 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_no_auth.starts_with("HTTP/1.1 401"));
+
+        // 3. GET /api/photo/media-0/download với cookie sai -> 401
+        let r_bad_cookie = send_raw_http(
+            port,
+            format!(
+                "GET /api/photo/media-0/download HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: exif_map_session=wrong\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r_bad_cookie.starts_with("HTTP/1.1 401"));
+
+        // 4. GET /api/photos chỉ có cookie phiên (thiếu X-Exif-Map-Token) -> vẫn 401
+        let r_json_cookie_only = send_raw_http(
+            port,
+            format!(
+                "GET /api/photos HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: exif_map_session={media_cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r_json_cookie_only.starts_with("HTTP/1.1 401"));
+
+        // 5. GET /api/photo/media-0 với cookie phiên hợp lệ -> 200
+        let r_ok_cookie = send_raw_http(
+            port,
+            format!(
+                "GET /api/photo/media-0 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: foo=bar; exif_map_session={media_cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r_ok_cookie.starts_with("HTTP/1.1 200"));
+
+        // 6. GET /api/photo/media-0/download với X-Exif-Map-Token hợp lệ -> 200
+        let r_ok_header = send_raw_http(
+            port,
+            format!(
+                "GET /api/photo/media-0/download HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Exif-Map-Token: {token}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r_ok_header.starts_with("HTTP/1.1 200"));
+
+        // 7. Sec-Fetch-Site: cross-site vẫn bị chặn 403 dù có cookie
+        let r_cross_site = send_raw_http(
+            port,
+            format!(
+                "GET /api/photo/media-0 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nCookie: exif_map_session={media_cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r_cross_site.starts_with("HTTP/1.1 403"));
+
+        server_handle.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_collect_image_paths_enforces_max_files_depth_and_size() {
+        let dir = env::temp_dir().join(format!("exif_map_limits_{}", next_unique_id("l")));
+        fs::create_dir_all(dir.join("lv1/lv2")).unwrap();
+
+        fs::write(dir.join("a.jpg"), vec![1u8; 100]).unwrap();
+        fs::write(dir.join("b.jpg"), vec![2u8; 100]).unwrap();
+        fs::write(dir.join("c.jpg"), vec![3u8; 100]).unwrap();
+        fs::write(dir.join("huge.jpg"), vec![4u8; 2048]).unwrap();
+        fs::write(dir.join("lv1/lv2/deep.jpg"), vec![5u8; 100]).unwrap();
+
+        let tight = ScanLimits {
+            max_files: 2,
+            max_depth: 2,
+            max_image_bytes: 1024,
+        };
+        let out_tight = collect_image_paths_with_limits(&dir, tight);
+        assert_eq!(out_tight.paths.len(), 2);
+        assert!(out_tight.truncated, "Phải báo truncated khi đạt ngưỡng max_files");
+
+        let loose = ScanLimits {
+            max_files: 20,
+            max_depth: 2,
+            max_image_bytes: 1024,
+        };
+        let out_loose = collect_image_paths_with_limits(&dir, loose);
+        assert!(!out_loose.truncated);
+        assert_eq!(out_loose.skipped_oversize, 1, "Phải bỏ qua đúng 1 ảnh vượt max_image_bytes");
+        assert_eq!(
+            out_loose.paths.len(),
+            3,
+            "Chỉ lấy 3 ảnh trong depth <= 2 và <= 1024 byte: {:?}",
+            out_loose.paths
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_ocr_stop_preserves_cache_and_halts_running_progress() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = generate_random_token();
+        let state = AppState::new(port, token.clone());
+
+        let tmp_dir = env::temp_dir().join(format!("exif_map_ocr_stop_{}", next_unique_id("st")));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let img_path = tmp_dir.join("keep.jpg");
+        fs::write(&img_path, b"dummy").unwrap();
+        if let Ok(mut cache) = state.ocr_cache.write() {
+            cache.insert(&img_path, "Giữ nguyên sau khi dừng".to_string());
+        }
+        if let Ok(mut prog) = state.ocr_progress.write() {
+            prog.running = true;
+            prog.done = 3;
+            prog.total = 10;
+        }
+        let state_check = state.clone();
+        let app = build_router(state);
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Thiếu token -> 401
+        let r_unauth = send_raw_http(
+            port,
+            format!(
+                "POST /api/ocr/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r_unauth.starts_with("HTTP/1.1 401"));
+
+        // Đủ token -> 200, dừng trạng thái running nhưng KHÔNG xóa cache RAM
+        let r_ok = send_raw_http(
+            port,
+            format!(
+                "POST /api/ocr/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nX-Exif-Map-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r_ok.starts_with("HTTP/1.1 200"));
+        assert!(r_ok.contains("\"stopped\":true"));
+        assert!(r_ok.contains("\"running\":false"));
+
+        let prog = state_check.ocr_progress.read().unwrap().clone();
+        assert!(!prog.running);
+        assert!(prog.stopped);
+        assert_eq!(prog.done, 3);
+        assert_eq!(
+            state_check.ocr_cache.read().unwrap().len(),
+            1,
+            "Dừng OCR không được xóa cache RAM"
+        );
+        assert_eq!(state_check.ocr_run_generation.load(Ordering::Acquire), 1);
+
+        server_handle.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
 }

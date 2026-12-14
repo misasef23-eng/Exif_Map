@@ -191,11 +191,11 @@
 
     <!-- Center Basemap Segmented Control (Desktop) -->
     <div id="basemapGroup" class="pointer-events-auto glass-panel rounded-2xl p-1 hidden md:flex items-center gap-1">
-      <button data-layer="topo" type="button" class="layer-btn px-3 py-1.5 text-xs font-semibold rounded-xl bg-slate-900 text-white shadow-xs transition">Địa hình</button>
+      <button data-layer="topo" type="button" class="layer-btn px-3 py-1.5 text-xs font-medium rounded-xl text-slate-700 hover:bg-white/80 transition">Địa hình</button>
       <button data-layer="street" type="button" class="layer-btn px-3 py-1.5 text-xs font-medium rounded-xl text-slate-700 hover:bg-white/80 transition">Đường phố</button>
       <button data-layer="satellite" type="button" class="layer-btn px-3 py-1.5 text-xs font-medium rounded-xl text-slate-700 hover:bg-white/80 transition">Vệ tinh</button>
       <button data-layer="dark" type="button" class="layer-btn px-3 py-1.5 text-xs font-medium rounded-xl text-slate-700 hover:bg-white/80 transition">Tối giản</button>
-      <button data-layer="offline" type="button" title="Tắt hoàn toàn tải bản đồ nền từ Esri (không gửi IP hay vùng tọa độ ra internet)" class="layer-btn px-3 py-1.5 text-xs font-medium rounded-xl text-emerald-700 hover:bg-emerald-50 transition">Ngoại tuyến</button>
+      <button data-layer="offline" type="button" title="Tắt hoàn toàn tải bản đồ nền từ Esri (mặc định an toàn — không gửi IP hay vùng tọa độ ra internet)" class="layer-btn px-3 py-1.5 text-xs font-semibold rounded-xl bg-emerald-700 text-white shadow-xs transition">Ngoại tuyến</button>
     </div>
 
     <!-- Right Action Pills -->
@@ -222,6 +222,14 @@
       </button>
     </div>
   </header>
+
+  <!-- Floating Offline-First Map Pill (Opt-in to Esri Tiles) -->
+  <div id="offlineMapBanner" class="fixed top-[74px] right-3.5 z-[465] glass-panel rounded-2xl px-3 py-2 flex items-center gap-2 border border-emerald-200/80 shadow-md max-w-[calc(100vw-28px)] sm:max-w-md">
+    <i data-lucide="shield-check" class="w-4 h-4 text-emerald-600 shrink-0"></i>
+    <span class="text-[11px] font-medium text-slate-800 leading-snug">Bản đồ <strong>Ngoại tuyến 100%</strong> (0 kết nối ngoài)</span>
+    <button id="btnEnableOnlineMap" type="button" class="px-2.5 py-1 text-[11px] font-semibold rounded-xl bg-slate-900 hover:bg-slate-800 text-white shrink-0 transition">Bật bản đồ Esri</button>
+    <button id="btnDismissOfflineBanner" type="button" aria-label="Ẩn thông báo ngoại tuyến" class="text-slate-400 hover:text-slate-700 px-1 text-sm leading-none shrink-0">&times;</button>
+  </div>
 
   <!-- Floating Collapsible Photo Manager Drawer (Left) -->
   <aside id="photoDrawer" class="fixed top-[74px] left-3.5 bottom-3.5 w-[calc(100vw-28px)] sm:w-[360px] z-[480] glass-panel rounded-2xl flex flex-col overflow-hidden transition-transform duration-300 ease-out">
@@ -268,10 +276,17 @@
         <span class="leading-snug">Phát hiện file cache cũ không mã hóa <code>.exif_map_ocr_cache.json</code>.</span>
         <button id="btnDeleteLegacyOcrCache" type="button" class="px-2 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold shrink-0 transition">Xóa file cũ</button>
       </div>
+      <div id="scanLimitWarnBox" class="hidden mt-2 p-2 rounded-xl bg-amber-50 border border-amber-200 text-[10px] text-amber-900 flex items-start justify-between gap-2">
+        <span id="scanLimitWarnText" class="leading-snug"></span>
+        <button id="btnCloseScanLimitWarn" type="button" aria-label="Đóng cảnh báo giới hạn quét" class="text-amber-700/70 hover:text-amber-950 px-1 rounded leading-none text-xs shrink-0">&times;</button>
+      </div>
       <div id="ocrProgressWrap" class="hidden mt-2">
-        <div class="flex items-center justify-between text-[10px] text-emerald-900 mb-1">
-          <span id="ocrProgressLabel">Đang nhận diện chữ...</span>
-          <span id="ocrProgressCount">0/0</span>
+        <div class="flex items-center justify-between gap-1.5 text-[10px] text-emerald-900 mb-1">
+          <span id="ocrProgressLabel" class="truncate">Đang nhận diện chữ...</span>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <span id="ocrProgressCount">0/0</span>
+            <button id="btnStopOcr" type="button" title="Dừng chạy OCR ngay sau ảnh hiện tại nhưng vẫn giữ nguyên toàn bộ kết quả đã quét và cache" class="hidden px-1.5 py-0.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white font-semibold transition">Dừng</button>
+          </div>
         </div>
         <div class="w-full h-1.5 bg-emerald-100 rounded-full overflow-hidden">
           <div id="ocrProgressBar" class="h-full bg-emerald-600 transition-all duration-300" style="width: 0%"></div>
@@ -1154,7 +1169,8 @@
         sort: 'newest'
       },
       viewMode: 'grid',
-      basemap: 'topo',
+      basemap: 'offline',
+      offlineBannerDismissed: false,
       showRoute: false,
       mapPickMode: false,
       serverHasExiftool: null,
@@ -1582,7 +1598,7 @@
       map = L.map('map', { zoomControl: false }).setView([16.06944, 106.5], 6);
       markersLayer = L.layerGroup().addTo(map);
       routeLayer = L.layerGroup().addTo(map);
-      setBasemap('topo');
+      setBasemap('offline');
 
       // Re-cluster dynamically on zoom so stacked photo pins split smoothly like Apple Photos
       map.on('zoomend', () => renderMap(false));
@@ -1605,10 +1621,15 @@
         map.removeLayer(currentTileLayer);
         currentTileLayer = null;
       }
+      const offlineBanner = document.getElementById('offlineMapBanner');
       if (key === 'offline') {
         if (mapEl) mapEl.classList.add('map-offline-grid');
+        if (offlineBanner && !state.offlineBannerDismissed) {
+          offlineBanner.classList.remove('hidden');
+        }
       } else {
         if (mapEl) mapEl.classList.remove('map-offline-grid');
+        if (offlineBanner) offlineBanner.classList.add('hidden');
         const cfg = BASEMAPS[key] || BASEMAPS.topo;
         currentTileLayer = L.tileLayer(cfg.url, {
           attribution: cfg.attr,
@@ -2334,6 +2355,32 @@
         const btn = e.target.closest('.layer-btn');
         if (btn) setBasemap(btn.dataset.layer);
       });
+      const btnEnableOnlineMap = document.getElementById('btnEnableOnlineMap');
+      if (btnEnableOnlineMap) {
+        btnEnableOnlineMap.addEventListener('click', () => {
+          setBasemap('topo');
+          showToast('Đã bật bản đồ nền Esri (server.arcgisonline.com). Bấm "Ngoại tuyến" bất kỳ lúc nào để tắt.', 4200);
+        });
+      }
+      const btnDismissOfflineBanner = document.getElementById('btnDismissOfflineBanner');
+      if (btnDismissOfflineBanner) {
+        btnDismissOfflineBanner.addEventListener('click', () => {
+          state.offlineBannerDismissed = true;
+          const banner = document.getElementById('offlineMapBanner');
+          if (banner) banner.classList.add('hidden');
+        });
+      }
+      const btnStopOcr = document.getElementById('btnStopOcr');
+      if (btnStopOcr) {
+        btnStopOcr.addEventListener('click', serverStopOcr);
+      }
+      const btnCloseScanLimitWarn = document.getElementById('btnCloseScanLimitWarn');
+      if (btnCloseScanLimitWarn) {
+        btnCloseScanLimitWarn.addEventListener('click', () => {
+          const box = document.getElementById('scanLimitWarnBox');
+          if (box) box.classList.add('hidden');
+        });
+      }
 
       document.getElementById('btnToggleRoute').addEventListener('click', () => {
         state.showRoute = !state.showRoute;
@@ -2492,11 +2539,21 @@
         if (exiftoolHdr !== null) {
           state.serverHasExiftool = exiftoolHdr === 'true';
         }
+        const scanTruncated = res.headers.get('X-Exif-Map-Scan-Truncated') === 'true';
+        const scanMaxFiles = parseInt(res.headers.get('X-Exif-Map-Scan-Max-Files') || '10000', 10);
+        const skippedOversize = parseInt(res.headers.get('X-Exif-Map-Scan-Skipped-Oversize') || '0', 10);
+
         const data = await res.json();
         if (!res.ok) {
           showToast(data.error || 'Không thể quét thư mục.');
           return;
         }
+        clearInterval(ocrPollTimer);
+        const progWrap = document.getElementById('ocrProgressWrap');
+        const stopBtn = document.getElementById('btnStopOcr');
+        if (progWrap) progWrap.classList.add('hidden');
+        if (stopBtn) stopBtn.classList.add('hidden');
+
         state.photos = data.map((p) => ({ ...p, isSample: false }));
         state.selectedIds = new Set(state.photos.filter((p) => p.lat !== null && p.lon !== null).map((p) => p.id));
         closeClusterBar();
@@ -2504,7 +2561,27 @@
         renderAll(true);
         const cached = state.photos.filter((p) => p.ocrStatus === 'cached').length;
         refreshOcrCacheStatus();
-        showToast(`Đã quét ${state.photos.length} ảnh (có sẵn ${cached} ảnh từ OCR cache).`);
+
+        const limitBox = document.getElementById('scanLimitWarnBox');
+        const limitText = document.getElementById('scanLimitWarnText');
+        if (limitBox && limitText) {
+          const notes = [];
+          if (scanTruncated) {
+            notes.push(`Đã tạm dừng quét tại giới hạn an toàn ${scanMaxFiles.toLocaleString('vi-VN')} ảnh để tránh quá tải RAM (có thể tăng bằng biến môi trường EXIF_MAP_MAX_SCAN_FILES).`);
+          }
+          if (skippedOversize > 0) {
+            notes.push(`Đã bỏ qua ${skippedOversize} tệp vượt giới hạn dung lượng mặc định (đổi bằng EXIF_MAP_MAX_IMAGE_BYTES).`);
+          }
+          if (notes.length > 0) {
+            limitText.textContent = notes.join(' ');
+            limitBox.classList.remove('hidden');
+          } else {
+            limitBox.classList.add('hidden');
+          }
+        }
+
+        const warnSuffix = scanTruncated ? ` (dừng tại giới hạn ${scanMaxFiles.toLocaleString('vi-VN')} ảnh)` : '';
+        showToast(`Đã quét ${state.photos.length} ảnh (có sẵn ${cached} ảnh từ OCR cache)${warnSuffix}.`, scanTruncated ? 5200 : 3400);
       } catch (_err) {
         showToast('Không kết nối được Rust local server.');
       }
@@ -2522,6 +2599,12 @@
           return;
         }
         document.getElementById('ocrProgressWrap').classList.remove('hidden');
+        const stopBtn = document.getElementById('btnStopOcr');
+        if (stopBtn) {
+          stopBtn.disabled = false;
+          stopBtn.textContent = 'Dừng';
+          stopBtn.classList.remove('hidden');
+        }
         if (ocrCacheState && !ocrCacheState.persistDisk) {
           showOcrCacheNotice('ram_run', false);
           showToast('Đang chạy OCR (Chỉ RAM — tắt server sẽ mất cache). Bật "Lưu cache OCR mã hóa" ngay bên dưới nếu muốn giữ lại.', 5200);
@@ -2532,6 +2615,45 @@
         startOcrPolling();
       } catch (_err) {
         showToast('Không kết nối được Rust local server.');
+      }
+    }
+
+    async function serverStopOcr() {
+      const stopBtn = document.getElementById('btnStopOcr');
+      if (stopBtn) {
+        stopBtn.disabled = true;
+        stopBtn.textContent = 'Đang dừng...';
+      }
+      try {
+        const res = await apiFetch('/api/ocr/stop', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error || 'Không thể dừng OCR.');
+          if (stopBtn) {
+            stopBtn.disabled = false;
+            stopBtn.textContent = 'Dừng';
+          }
+          return;
+        }
+        clearInterval(ocrPollTimer);
+        if (stopBtn) {
+          stopBtn.classList.add('hidden');
+          stopBtn.disabled = false;
+          stopBtn.textContent = 'Dừng';
+        }
+        const prog = data.progress || {};
+        const done = prog.done || 0;
+        const total = prog.total || 0;
+        const lbl = document.getElementById('ocrProgressLabel');
+        if (lbl) lbl.textContent = `Đã dừng OCR (giữ ${done}/${total} ảnh đã xử lý)`;
+        refreshOcrCacheStatus();
+        showToast('Đã dừng OCR sau ảnh hiện tại (giữ nguyên toàn bộ kết quả đã quét và cache).', 4200);
+      } catch (_err) {
+        if (stopBtn) {
+          stopBtn.disabled = false;
+          stopBtn.textContent = 'Dừng';
+        }
+        showToast('Không kết nối được Rust local server để dừng OCR.');
       }
     }
 
@@ -2546,9 +2668,15 @@
           const pct = prog.total > 0 ? Math.round((prog.done / prog.total) * 100) : 100;
           document.getElementById('ocrProgressBar').style.width = `${pct}%`;
           document.getElementById('ocrProgressCount').textContent = `${prog.done}/${prog.total}`;
+          const stopBtn = document.getElementById('btnStopOcr');
+          if (stopBtn) {
+            stopBtn.classList.toggle('hidden', !prog.running);
+          }
           document.getElementById('ocrProgressLabel').textContent = prog.running
             ? `Đang quét OCR (cache: ${prog.fromCache})...`
-            : `Hoàn tất OCR (cache: ${prog.fromCache}, lỗi: ${prog.errors})`;
+            : prog.stopped
+              ? `Đã dừng OCR (giữ ${prog.done}/${prog.total} ảnh đã xử lý)`
+              : `Hoàn tất OCR (cache: ${prog.fromCache}, lỗi: ${prog.errors})`;
 
           if (Array.isArray(data.photos) && data.photos.length > 0) {
             state.photos = data.photos.map((p) => ({ ...p, isSample: false }));
@@ -2557,7 +2685,11 @@
           if (!prog.running) {
             clearInterval(ocrPollTimer);
             refreshOcrCacheStatus();
-            showToast(`OCR hoàn tất ${prog.done}/${prog.total} ảnh (từ cache: ${prog.fromCache}).`);
+            if (prog.stopped) {
+              showToast(`Đã dừng OCR (${prog.done}/${prog.total} ảnh đã xử lý vẫn được giữ lại).`);
+            } else {
+              showToast(`OCR hoàn tất ${prog.done}/${prog.total} ảnh (từ cache: ${prog.fromCache}).`);
+            }
           }
         } catch (_e) {
           clearInterval(ocrPollTimer);
@@ -2808,7 +2940,9 @@
         const progBar = document.getElementById('ocrProgressBar');
         const progCount = document.getElementById('ocrProgressCount');
         const progLabel = document.getElementById('ocrProgressLabel');
+        const stopBtn = document.getElementById('btnStopOcr');
         if (progWrap) progWrap.classList.add('hidden');
+        if (stopBtn) stopBtn.classList.add('hidden');
         if (progBar) progBar.style.width = '0%';
         if (progCount) progCount.textContent = '0/0';
         if (progLabel) progLabel.textContent = 'Đang nhận diện chữ...';
@@ -3015,16 +3149,16 @@
       const items = [
         {
           status: 'ok',
-          title: 'Không sửa tệp gốc (Non-destructive)',
-          detail: 'Mọi bản xóa EXIF, sửa metadata hay che mờ đều lưu sang bản sao mới (chống symlink).'
+          title: 'Không sửa tệp gốc (Non-destructive, quyền 0700/0600)',
+          detail: 'Mọi bản xóa EXIF, sửa metadata hay che mờ đều lưu sang bản sao mới (chống symlink, siết quyền 0700/0600 trên Unix).'
         },
         {
           status: isOfflineMap ? 'ok' : 'risk',
           title: isOfflineMap
-            ? 'Bản đồ Ngoại tuyến 100% (không gọi máy chủ ngoài)'
+            ? 'Bản đồ Ngoại tuyến 100% (mặc định — 0 kết nối ngoài)'
             : 'Bản đồ nền đang tải tile từ Esri (bên thứ ba)',
           detail: isOfflineMap
-            ? 'Đã tắt tải bản đồ nền — không gửi IP hay vùng tọa độ GPS tới bên thứ ba.'
+            ? 'Mặc định tắt hoàn toàn tải bản đồ nền — không gửi IP hay vùng tọa độ GPS tới bên thứ ba.'
             : 'server.arcgisonline.com thấy IP và vùng bản đồ bạn đang xem. Bấm nút "Ngoại tuyến" trên thanh bản đồ để tắt.'
         },
         {
