@@ -4,14 +4,14 @@ use chacha20poly1305::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-use std::process::Stdio;
+use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Tên file cache plaintext cũ từng lưu ở thư mục chạy lệnh (chỉ dùng để phát hiện & nhắc xóa).
 pub const LEGACY_OCR_CACHE_FILE: &str = ".exif_map_ocr_cache.json";
@@ -260,22 +260,37 @@ pub fn backup_unreadable_cache(cache_path: &Path) -> Result<Option<PathBuf>, Str
     Ok(Some(bak_path))
 }
 
-fn collect_legacy_plaintext_paths(extra_dir: Option<&Path>) -> Vec<PathBuf> {
+/// Trả về danh sách đường dẫn đầy đủ của các file cache cũ không mã hóa (`.exif_map_ocr_cache.json`)
+/// tìm thấy ở thư mục chạy lệnh và thư mục ảnh đang quét (nếu có), đã khử trùng lặp.
+pub fn legacy_plaintext_paths_in(extra_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut seen = Vec::new();
 
-    let mut candidates = vec![PathBuf::from(LEGACY_OCR_CACHE_FILE)];
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = env::current_dir() {
+        candidates.push(cwd.join(LEGACY_OCR_CACHE_FILE));
+    } else {
+        candidates.push(PathBuf::from(LEGACY_OCR_CACHE_FILE));
+    }
     if let Some(dir) = extra_dir {
-        candidates.push(dir.join(LEGACY_OCR_CACHE_FILE));
+        let abs_dir = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else if let Ok(cwd) = env::current_dir() {
+            cwd.join(dir)
+        } else {
+            dir.to_path_buf()
+        };
+        candidates.push(abs_dir.join(LEGACY_OCR_CACHE_FILE));
     }
 
-    for cand in candidates {
-        if cand.is_file() {
-            let canon = fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
-            if !seen.contains(&canon) {
-                seen.push(canon);
-                found.push(cand);
-            }
+    for p in candidates {
+        if !p.is_file() {
+            continue;
+        }
+        let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if !seen.iter().any(|s| s == &canon) {
+            seen.push(canon);
+            found.push(p);
         }
     }
     found
@@ -288,12 +303,12 @@ pub fn legacy_plaintext_exists() -> bool {
 
 /// Kiểm tra file cache cũ không mã hóa ở thư mục chạy lệnh lẫn thư mục ảnh đang quét (nếu có).
 pub fn legacy_plaintext_exists_in(extra_dir: Option<&Path>) -> bool {
-    !collect_legacy_plaintext_paths(extra_dir).is_empty()
+    !legacy_plaintext_paths_in(extra_dir).is_empty()
 }
 
 /// Xóa toàn bộ file cache cũ không mã hóa tìm thấy ở thư mục chạy lệnh và thư mục ảnh đang quét.
 pub fn remove_legacy_plaintext_in(extra_dir: Option<&Path>) -> Result<bool, String> {
-    let paths = collect_legacy_plaintext_paths(extra_dir);
+    let paths = legacy_plaintext_paths_in(extra_dir);
     if paths.is_empty() {
         return Ok(false);
     }
@@ -411,12 +426,7 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
     }
 
-    // Trên Windows, fs::rename có thể báo lỗi nếu tệp đích đã tồn tại -> xóa tệp cũ trước khi rename
-    #[cfg(target_os = "windows")]
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-
+    // Trên cả Unix và Windows (MoveFileExW MOVEFILE_REPLACE_EXISTING), fs::rename thay thế tệp đích trực tiếp không cần xóa trước
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("Không thể hoàn tất lưu tệp cache OCR: {e}")
@@ -461,6 +471,72 @@ fn generate_random_key() -> Result<[u8; 32], String> {
 /// - Linux: lưu tệp khóa quyền 0600 ở `$XDG_DATA_HOME/exif_map/ocr_cache.key` (tách khỏi thư mục cache).
 static MASTER_KEY_CACHE: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
 
+/// Chạy lệnh ngoài có giới hạn thời gian (timeout) và đọc đồng thời stdout/stderr trên 2 luồng
+/// để tránh treo tiến trình hoặc deadlock bộ đệm pipe khi gặp tệp ảnh hỏng.
+fn run_command_output_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<Output, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Không thể khởi chạy {label}: {e}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!(
+                        "Quá thời gian chờ ({} giây) khi chạy {label}.",
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("Lỗi theo dõi tiến trình {label}: {e}"));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Phân biệt chính xác lỗi "chưa tồn tại mục khóa trong macOS Keychain" (exit code 44 / `errSecItemNotFound`)
 /// với các lỗi khác (Keychain bị khóa, người dùng bấm Deny, lỗi hệ thống) để KHÔNG BAO GIỜ âm thầm ghi đè khóa cũ.
 #[allow(dead_code)]
@@ -486,10 +562,13 @@ fn load_or_create_master_key_uncached() -> Result<[u8; 32], String> {
         const SERVICE: &str = "exif_map.ocr_cache";
         const ACCOUNT: &str = "default";
 
-        let find = Command::new("/usr/bin/security")
-            .args(["find-generic-password", "-s", SERVICE, "-a", ACCOUNT, "-w"])
-            .output()
-            .map_err(|e| format!("Không thể truy cập macOS Keychain (/usr/bin/security): {e}"))?;
+        let mut find_cmd = Command::new("/usr/bin/security");
+        find_cmd.args(["find-generic-password", "-s", SERVICE, "-a", ACCOUNT, "-w"]);
+        let find = run_command_output_with_timeout(
+            &mut find_cmd,
+            Duration::from_secs(15),
+            "macOS Keychain (/usr/bin/security)",
+        )?;
 
         if find.status.success() {
             let secret = String::from_utf8_lossy(&find.stdout);
@@ -721,12 +800,13 @@ do {
 }
 "#;
 
-    let output = Command::new("/usr/bin/swift")
-        .arg("-e")
-        .arg(SWIFT_VISION_SCRIPT)
-        .arg(image_path)
-        .output()
-        .map_err(|e| format!("Không thể chạy macOS Vision qua swift: {e}"))?;
+    let mut cmd = Command::new("/usr/bin/swift");
+    cmd.arg("-e").arg(SWIFT_VISION_SCRIPT).arg(image_path);
+    let output = run_command_output_with_timeout(
+        &mut cmd,
+        Duration::from_secs(60),
+        "macOS Vision OCR (swift)",
+    )?;
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -783,16 +863,18 @@ Write-Output $result.Text
 
 #[cfg(target_os = "windows")]
 fn recognize_windows_ocr(image_path: &Path) -> Result<String, String> {
-    let output = Command::new("powershell")
-        .env("EXIF_MAP_OCR_PATH", image_path)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            windows_ocr_powershell_script(),
-        ])
-        .output()
-        .map_err(|e| format!("Không thể chạy Windows OCR qua PowerShell: {e}"))?;
+    let mut cmd = Command::new("powershell");
+    cmd.env("EXIF_MAP_OCR_PATH", image_path).args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        windows_ocr_powershell_script(),
+    ]);
+    let output = run_command_output_with_timeout(
+        &mut cmd,
+        Duration::from_secs(60),
+        "Windows OCR (PowerShell)",
+    )?;
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -808,12 +890,15 @@ fn recognize_windows_ocr(image_path: &Path) -> Result<String, String> {
 
 #[cfg(target_os = "linux")]
 fn recognize_linux_tesseract(image_path: &Path) -> Result<String, String> {
-    let output = Command::new("tesseract")
-        .arg(image_path)
+    let mut cmd = Command::new("tesseract");
+    cmd.arg(image_path)
         .arg("stdout")
-        .args(["-l", "vie+eng", "--psm", "3"])
-        .output()
-        .map_err(|e| format!("Không thể chạy tesseract (hãy cài tesseract-ocr): {e}"))?;
+        .args(["-l", "vie+eng", "--psm", "3"]);
+    let output = run_command_output_with_timeout(
+        &mut cmd,
+        Duration::from_secs(60),
+        "Linux Tesseract OCR",
+    )?;
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();

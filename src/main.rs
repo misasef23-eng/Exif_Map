@@ -2,7 +2,7 @@ mod ocr;
 mod writer;
 
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State},
     http::{header, HeaderName, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
@@ -10,6 +10,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use tokio_util::io::ReaderStream;
 use exif::{Exif, In, Rational, Reader, Tag, Value};
 use ocr::{normalize_vi, OcrCache};
 use writer::{
@@ -70,6 +71,7 @@ struct AppState {
     ocr_disk_lock: Arc<Mutex<()>>,
     ocr_cache_path: Option<PathBuf>,
     last_scanned_dir: Arc<RwLock<Option<PathBuf>>>,
+    clipboard_temp_dir: PathBuf,
     security: SecurityConfig,
 }
 
@@ -81,6 +83,9 @@ impl AppState {
 
     fn new_with_ocr_persist(port: u16, token: String, persist_disk: bool) -> Self {
         let csp_nonce = generate_random_token();
+        let rand_suffix = &csp_nonce[..12.min(csp_nonce.len())];
+        let clipboard_temp_dir =
+            env::temp_dir().join(format!("exif_map_clip_{}_{}", process::id(), rand_suffix));
         Self {
             photos: Arc::new(RwLock::new(Vec::new())),
             videos: Arc::new(RwLock::new(Vec::new())),
@@ -91,6 +96,7 @@ impl AppState {
             ocr_disk_lock: Arc::new(Mutex::new(())),
             ocr_cache_path: None,
             last_scanned_dir: Arc::new(RwLock::new(None)),
+            clipboard_temp_dir,
             security: SecurityConfig {
                 port,
                 token,
@@ -293,29 +299,59 @@ fn apply_api_security_headers(mut resp: Response) -> Response {
     resp
 }
 
-/// Middleware bảo vệ toàn bộ route `/api/*`:
-/// a) Kiểm tra Host (chống DNS rebinding).
-/// b) Kiểm tra Origin & Sec-Fetch-Site: cross-site (chống CSRF).
-/// c) Kiểm tra X-Exif-Map-Token constant-time cho POST/PUT/DELETE/PATCH.
-/// d) Gắn X-Content-Type-Options: nosniff và Cache-Control: no-store.
-async fn api_security_middleware(
-    State(sec): State<SecurityConfig>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let expected_ip = format!("127.0.0.1:{}", sec.port);
-    let expected_lh = format!("localhost:{}", sec.port);
-    let host_ok = req
-        .headers()
+fn is_allowed_local_host(req: &Request, port: u16) -> bool {
+    let expected_ip = format!("127.0.0.1:{port}");
+    let expected_lh = format!("localhost:{port}");
+    req.headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .map(|h| {
             let lower = h.trim().to_ascii_lowercase();
             lower == expected_ip || lower == expected_lh
         })
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
 
-    if !host_ok {
+/// Middleware kiểm tra Host cho trang gốc `/` (ngăn DNS rebinding đọc token phiên từ HTML).
+async fn root_host_check_middleware(
+    State(sec): State<SecurityConfig>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !is_allowed_local_host(&req, sec.port) {
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CACHE_CONTROL, "no-store")],
+            "Host không hợp lệ (đã chặn DNS rebinding).",
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+/// Kiểm tra xem route GET có trả dữ liệu JSON/metadata nhạy cảm (cần bắt buộc X-Exif-Map-Token) hay không.
+/// Ngoại lệ duy nhất là các tài nguyên media tải trực tiếp bởi thẻ `<img>` hoặc `<a download>` của trình duyệt.
+fn is_media_direct_get(path: &str) -> bool {
+    if let Some(rest) = path.strip_prefix("/api/photo/") {
+        return !rest.is_empty() && (!rest.contains('/') || rest.ends_with("/download"));
+    }
+    if let Some(rest) = path.strip_prefix("/api/video/") {
+        return rest.ends_with("/download");
+    }
+    false
+}
+
+/// Middleware bảo vệ toàn bộ route `/api/*`:
+/// a) Kiểm tra Host (chống DNS rebinding).
+/// b) Kiểm tra Origin & Sec-Fetch-Site: cross-site (chống CSRF).
+/// c) Kiểm tra X-Exif-Map-Token constant-time cho mọi phương thức ghi VÀ mọi GET JSON nhạy cảm.
+/// d) Gắn X-Content-Type-Options: nosniff và Cache-Control: no-store.
+async fn api_security_middleware(
+    State(sec): State<SecurityConfig>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !is_allowed_local_host(&req, sec.port) {
         return apply_api_security_headers(
             (
                 StatusCode::FORBIDDEN,
@@ -364,10 +400,12 @@ async fn api_security_middleware(
         }
     }
 
-    if matches!(
+    let needs_token = matches!(
         *req.method(),
         Method::POST | Method::PUT | Method::DELETE | Method::PATCH
-    ) {
+    ) || (*req.method() == Method::GET && !is_media_direct_get(req.uri().path()));
+
+    if needs_token {
         let provided = req
             .headers()
             .get("x-exif-map-token")
@@ -408,6 +446,8 @@ fn build_router(state: AppState) -> Router {
         )
         .route("/api/ocr/start", post(api_start_ocr))
         .route("/api/ocr/status", get(api_ocr_status))
+        .route("/api/capabilities", get(api_capabilities))
+        .route("/api/capabilities/refresh", post(api_refresh_capabilities))
         .route("/api/ocr/cache/status", get(api_ocr_cache_status))
         .route("/api/ocr/cache/mode", post(api_ocr_cache_set_mode))
         .route("/api/ocr/cache/clear", post(api_ocr_cache_clear))
@@ -423,8 +463,15 @@ fn build_router(state: AppState) -> Router {
         )
         .route_layer(middleware::from_fn_with_state(sec, api_security_middleware));
 
-    Router::new()
+    let root_route = Router::new()
         .route("/", get(serve_index))
+        .route_layer(middleware::from_fn_with_state(
+            state.security.clone(),
+            root_host_check_middleware,
+        ));
+
+    Router::new()
+        .merge(root_route)
         .route("/vendor/tailwind.js", get(serve_vendor_tailwind))
         .route("/vendor/leaflet.css", get(serve_vendor_leaflet_css))
         .route("/vendor/leaflet.js", get(serve_vendor_leaflet_js))
@@ -587,6 +634,16 @@ async fn main() {
         );
     }
 
+    // Dọn sạch thư mục tạm clipboard cũ (chỉ xóa nếu là thư mục thật, không đi theo symlink)
+    let legacy_clip_dir = env::temp_dir().join("exif_map_clipboard");
+    if fs::symlink_metadata(&legacy_clip_dir)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_dir_all(&legacy_clip_dir);
+    }
+    let session_clip_dir = state.clipboard_temp_dir.clone();
+
     let app = build_router(state);
 
     let addr = format!("127.0.0.1:{port}");
@@ -598,8 +655,19 @@ async fn main() {
     eprintln!("Nhấn Ctrl+C để dừng server.");
 
     axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            eprintln!("\nĐang tắt server và dọn sạch tệp tạm phiên...");
+        })
         .await
         .expect("Lỗi chạy axum server");
+
+    if fs::symlink_metadata(&session_clip_dir)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_dir_all(&session_clip_dir);
+    }
 }
 
 async fn serve_index(State(state): State<AppState>) -> impl IntoResponse {
@@ -1142,6 +1210,69 @@ async fn api_censor_video(
     .into_response()
 }
 
+/// Tạo giá trị header `Content-Disposition` chuẩn RFC 5987 (hỗ trợ tên tệp tiếng Việt UTF-8 trên mọi trình duyệt).
+fn build_content_disposition(filename: &str) -> String {
+    let sanitized: String = filename
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| {
+            if matches!(c, '/' | '\\' | '"' | ';') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let clean = if sanitized.trim().is_empty() {
+        "download".to_string()
+    } else {
+        sanitized
+    };
+    let ascii_fallback: String = clean
+        .chars()
+        .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '_' })
+        .collect();
+    let mut encoded = String::with_capacity(clean.len() * 2);
+    for &b in clean.as_bytes() {
+        let is_attr_char = b.is_ascii_alphanumeric()
+            || matches!(b, b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~');
+        if is_attr_char {
+            encoded.push(b as char);
+        } else {
+            let _ = write!(&mut encoded, "%{b:02X}");
+        }
+    }
+    format!("attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+/// Truyền tệp dạng streaming từng chunk (không nạp toàn bộ tệp hàng GB vào RAM).
+async fn stream_file_response(
+    path: &Path,
+    mime: &'static str,
+    download_name: Option<&str>,
+) -> Response {
+    let Ok(file) = tokio::fs::File::open(path).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Không thể mở tệp để truyền tải").into_response();
+    };
+    let content_len = file.metadata().await.ok().map(|m| m.len());
+    let stream = ReaderStream::new(file);
+    let mut resp = Body::from_stream(stream).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    if let Some(len) = content_len {
+        if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+            headers.insert(header::CONTENT_LENGTH, v);
+        }
+    }
+    if let Some(name) = download_name {
+        let disp = build_content_disposition(name);
+        if let Ok(v) = HeaderValue::from_str(&disp) {
+            headers.insert(header::CONTENT_DISPOSITION, v);
+        }
+    }
+    resp
+}
+
 async fn api_download_video(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -1157,27 +1288,15 @@ async fn api_download_video(
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     };
 
-    let Ok(bytes) = fs::read(&path) else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "Không thể đọc tệp video").into_response();
-    };
-
     let mime = guess_mime(&path);
     let final_name = params
         .filename
         .as_deref()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .map(|s| s.replace(['/', '\\', '"'], "_"))
-        .unwrap_or(filename);
-    let disp = format!("attachment; filename=\"{}\"", final_name);
-    (
-        [
-            (header::CONTENT_TYPE, mime.to_string()),
-            (header::CONTENT_DISPOSITION, disp),
-        ],
-        bytes,
-    )
-        .into_response()
+        .unwrap_or(&filename)
+        .to_string();
+    stream_file_response(&path, mime, Some(&final_name)).await
 }
 
 async fn api_copy_video_to_clipboard(
@@ -1214,26 +1333,32 @@ async fn api_copy_video_to_clipboard(
 }
 
 async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
-    {
-        if let Ok(prog) = state.ocr_progress.read() {
-            if prog.running {
-                return (StatusCode::ACCEPTED, Json(prog.clone())).into_response();
+    // Khóa atomic ocr_progress.write() suốt bước kiểm tra -> chiếm quyền chạy để loại bỏ TOCTOU khi 2 request đến cùng lúc.
+    // (Thứ tự lock luôn giữ ocr_progress -> photos.read() chỉ tại đây; mọi chỗ khác đều đã thả photos trước khi chạm ocr_progress nên không deadlock.)
+    let (jobs, start_gen) = {
+        let mut prog = match state.ocr_progress.write() {
+            Ok(g) => g,
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "Lỗi khóa trạng thái OCR." })),
+                )
+                    .into_response();
             }
+        };
+        if prog.running {
+            return (StatusCode::ACCEPTED, Json(prog.clone())).into_response();
         }
-    }
-
-    let jobs: Vec<(String, PathBuf)> = state
-        .photos
-        .read()
-        .map(|g| {
-            g.iter()
-                .map(|p| (p.id.clone(), p.disk_path.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let total = jobs.len();
-    if let Ok(mut prog) = state.ocr_progress.write() {
+        let jobs: Vec<(String, PathBuf)> = state
+            .photos
+            .read()
+            .map(|g| {
+                g.iter()
+                    .map(|p| (p.id.clone(), p.disk_path.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let total = jobs.len();
         *prog = OcrProgress {
             running: total > 0,
             done: 0,
@@ -1241,14 +1366,14 @@ async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
             from_cache: 0,
             errors: 0,
         };
-    }
-
-    if total == 0 {
-        return (StatusCode::OK, Json(OcrProgress::default())).into_response();
-    }
+        if total == 0 {
+            return (StatusCode::OK, Json(prog.clone())).into_response();
+        }
+        let gen = state.ocr_cache_generation.load(Ordering::Acquire);
+        (jobs, gen)
+    };
 
     let bg_state = state.clone();
-    let start_gen = state.ocr_cache_generation.load(Ordering::Acquire);
     tokio::task::spawn_blocking(move || {
         let mut cache = bg_state
             .ocr_cache
@@ -1298,7 +1423,9 @@ async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
                     break;
                 }
                 if let Some(item) = photos.iter_mut().find(|p| p.id == id) {
-                    item.record.ocr_text = text_opt;
+                    if !had_error {
+                        item.record.ocr_text = text_opt;
+                    }
                     item.record.ocr_status = status;
                 }
             }
@@ -1318,7 +1445,7 @@ async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
                 }
             }
 
-            // Debounce lưu định kỳ: ghi sau mỗi 25 ảnh mới HOẶC mỗi 5 giây (tránh O(n²) trên thư mục lớn)
+            // Debounce lưu định kỳ: ghi sau mỗi 25 ảnh mới HOẶC mỗi 5 giây để giảm tần suất ghi đĩa trên thư mục lớn
             if !pending_entries.is_empty()
                 && (pending_entries.len() >= OCR_FLUSH_MAX_PENDING
                     || last_flush.elapsed() >= OCR_FLUSH_INTERVAL)
@@ -1385,7 +1512,17 @@ struct OcrCacheStatusResponse {
     key_storage: &'static str,
     disk_file_exists: bool,
     legacy_plaintext_found: bool,
+    legacy_plaintext_paths: Vec<String>,
     legacy_file_name: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OcrCacheModeResponse {
+    #[serde(flatten)]
+    status: OcrCacheStatusResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    corrupt_backup_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1412,6 +1549,10 @@ fn build_ocr_cache_status(state: &AppState) -> OcrCacheStatusResponse {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let extra_dir = state.last_scanned_dir.read().ok().and_then(|g| g.clone());
+    let legacy_paths: Vec<String> = ocr::legacy_plaintext_paths_in(extra_dir.as_deref())
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
 
     OcrCacheStatusResponse {
         persist_disk,
@@ -1424,8 +1565,57 @@ fn build_ocr_cache_status(state: &AppState) -> OcrCacheStatusResponse {
         cache_path,
         key_storage: ocr::key_storage_description(),
         disk_file_exists,
-        legacy_plaintext_found: ocr::legacy_plaintext_exists_in(extra_dir.as_deref()),
+        legacy_plaintext_found: !legacy_paths.is_empty(),
+        legacy_plaintext_paths: legacy_paths,
         legacy_file_name: ocr::LEGACY_OCR_CACHE_FILE,
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CapabilitiesResponse {
+    exiftool_available: bool,
+    ffmpeg_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exiftool_warning: Option<String>,
+    os: &'static str,
+    local_only: bool,
+}
+
+fn build_capabilities_response() -> CapabilitiesResponse {
+    CapabilitiesResponse {
+        exiftool_available: writer::is_exiftool_available(),
+        ffmpeg_available: writer::is_ffmpeg_available(),
+        exiftool_warning: writer::exiftool_version_warning(),
+        os: env::consts::OS,
+        local_only: true,
+    }
+}
+
+async fn api_capabilities() -> impl IntoResponse {
+    match tokio::task::spawn_blocking(build_capabilities_response).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Không thể kiểm tra công cụ hệ thống." })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_refresh_capabilities() -> impl IntoResponse {
+    match tokio::task::spawn_blocking(|| {
+        writer::refresh_tool_capabilities();
+        build_capabilities_response()
+    })
+    .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Không thể làm mới trạng thái công cụ hệ thống." })),
+        )
+            .into_response(),
     }
 }
 
@@ -1449,14 +1639,18 @@ async fn api_ocr_cache_set_mode(
     let remove_disk = payload.remove_disk;
     let st = state.clone();
 
-    let work = tokio::task::spawn_blocking(move || -> Result<OcrCacheStatusResponse, String> {
+    let work = tokio::task::spawn_blocking(move || -> Result<OcrCacheModeResponse, String> {
         let _disk_guard = st
             .ocr_disk_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let mut corrupt_backup_path = None;
         if want_persist {
             let cache_path = st.resolve_ocr_cache_path()?;
-            let disk_cache = OcrCache::load_encrypted(&cache_path)?;
+            // Đồng bộ với CLI: giữ nguyên file nếu lỗi khóa Keychain/DPAPI (fail-closed),
+            // nhưng nếu đúng khóa mà ciphertext hỏng thì sao lưu sang .bak thay vì chặn người dùng.
+            let (disk_cache, backup_opt) = OcrCache::try_load_or_backup(&cache_path, &ocr::OsKeyProvider)?;
+            corrupt_backup_path = backup_opt.map(|p| p.to_string_lossy().into_owned());
             let merged = {
                 let mut guard = st
                     .ocr_cache
@@ -1469,14 +1663,17 @@ async fn api_ocr_cache_set_mode(
             merged.save_encrypted(&cache_path)?;
             st.ocr_persist_disk.store(true, Ordering::Relaxed);
         } else {
-            st.ocr_persist_disk.store(false, Ordering::Relaxed);
+            // Xóa file trên đĩa xong mới tắt cờ để nếu remove_disk lỗi thì trạng thái vẫn nhất quán
             if remove_disk {
-                if let Ok(cache_path) = st.resolve_ocr_cache_path() {
-                    let _ = ocr::remove_disk_cache(&cache_path)?;
-                }
+                let cache_path = st.resolve_ocr_cache_path()?;
+                let _ = ocr::remove_disk_cache(&cache_path)?;
             }
+            st.ocr_persist_disk.store(false, Ordering::Relaxed);
         }
-        Ok(build_ocr_cache_status(&st))
+        Ok(OcrCacheModeResponse {
+            status: build_ocr_cache_status(&st),
+            corrupt_backup_path,
+        })
     })
     .await;
 
@@ -1624,12 +1821,8 @@ async fn api_serve_photo(
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     };
 
-    let Ok(bytes) = fs::read(&path) else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "Không thể đọc tệp ảnh").into_response();
-    };
-
     let mime = guess_mime(&path);
-    ([(header::CONTENT_TYPE, mime)], bytes).into_response()
+    stream_file_response(&path, mime, None).await
 }
 
 
@@ -1660,19 +1853,32 @@ async fn api_write_metadata_copy(
             .into_response();
     };
 
-    let dst_path = match write_metadata_copy(&src_path, &patch) {
-        Ok(p) => p,
-        Err(err) => {
+    let new_id = next_unique_id("edited");
+    let id_for_bg = new_id.clone();
+    let work = tokio::task::spawn_blocking(move || -> Result<(PathBuf, PhotoRecord), String> {
+        let dst_path = write_metadata_copy(&src_path, &patch)?;
+        let record = read_photo_record(&id_for_bg, &dst_path);
+        Ok((dst_path, record))
+    })
+    .await;
+
+    let (dst_path, record) = match work {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": err })),
             )
                 .into_response();
         }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Lỗi tác vụ nền khi ghi bản sao EXIF." })),
+            )
+                .into_response();
+        }
     };
-
-    let new_id = next_unique_id("edited");
-    let record = read_photo_record(&new_id, &dst_path);
     let saved_path = dst_path.to_string_lossy().into_owned();
     let download_url = format!("/api/photo/{new_id}/download");
 
@@ -1937,27 +2143,15 @@ async fn api_download_photo(
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     };
 
-    let Ok(bytes) = fs::read(&path) else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "Không thể đọc tệp ảnh").into_response();
-    };
-
     let mime = guess_mime(&path);
     let final_name = params
         .filename
         .as_deref()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .map(|s| s.replace(['/', '\\', '"'], "_"))
-        .unwrap_or(filename);
-    let disp = format!("attachment; filename=\"{}\"", final_name);
-    (
-        [
-            (header::CONTENT_TYPE, mime.to_string()),
-            (header::CONTENT_DISPOSITION, disp),
-        ],
-        bytes,
-    )
-        .into_response()
+        .unwrap_or(&filename)
+        .to_string();
+    stream_file_response(&path, mime, Some(&final_name)).await
 }
 
 async fn api_copy_photo_to_clipboard(
@@ -1994,6 +2188,7 @@ async fn api_copy_photo_to_clipboard(
 }
 
 async fn api_copy_uploaded_to_clipboard(
+    State(state): State<AppState>,
     Query(params): Query<FilenameQueryParams>,
     body: Bytes,
 ) -> impl IntoResponse {
@@ -2020,34 +2215,84 @@ async fn api_copy_uploaded_to_clipboard(
         })
         .collect();
 
-    let clip_dir = env::temp_dir().join("exif_map_clipboard");
-    if let Err(e) = fs::create_dir_all(&clip_dir) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Không thể tạo thư mục tạm clipboard: {e}") })),
-        )
-            .into_response();
-    }
+    let clip_dir = state.clipboard_temp_dir.clone();
+    let name_bg = safe_name.clone();
+    let work = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            match fs::symlink_metadata(&clip_dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err("Thư mục tạm clipboard không hợp lệ hoặc là symlink.".to_string());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&clip_dir)
+                        .map_err(|err| format!("Không thể tạo thư mục tạm clipboard: {err}"))?;
+                }
+                Err(e) => {
+                    return Err(format!("Không thể kiểm tra thư mục tạm clipboard: {e}"));
+                }
+            }
+            let _ = fs::set_permissions(&clip_dir, fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(not(unix))]
+        {
+            writer::ensure_safe_output_dir(&clip_dir)?;
+        }
+        // Dọn các tệp tạm clipboard cũ trong cùng phiên trước khi ghi tệp mới để giảm thời gian lưu tạm
+        if let Ok(entries) = fs::read_dir(&clip_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        let dst_path = clip_dir.join(&name_bg);
+        {
+            use std::io::Write;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts
+                .open(&dst_path)
+                .map_err(|e| format!("Không thể tạo tệp tạm clipboard: {e}"))?;
+            f.write_all(&body)
+                .map_err(|e| format!("Không thể ghi tệp tạm clipboard: {e}"))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o600));
+        }
+        copy_file_to_clipboard(&dst_path)?;
+        Ok(dst_path)
+    })
+    .await;
 
-    let dst_path = clip_dir.join(&safe_name);
-    if let Err(e) = fs::write(&dst_path, &body) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Không thể ghi tệp tạm clipboard: {e}") })),
-        )
-            .into_response();
-    }
-
-    match copy_file_to_clipboard(&dst_path) {
-        Ok(()) => Json(serde_json::json!({
+    match work {
+        Ok(Ok(dst_path)) => Json(serde_json::json!({
             "ok": true,
             "filename": safe_name,
             "path": dst_path.to_string_lossy()
         }))
         .into_response(),
-        Err(err) => (
+        Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Lỗi tác vụ nền khi sao chép tệp vào clipboard." })),
         )
             .into_response(),
     }
@@ -2229,6 +2474,18 @@ fn collect_image_paths(input: &Path) -> Vec<PathBuf> {
 
     WalkDir::new(input)
         .into_iter()
+        .filter_entry(|e| {
+            if e.depth() > 0 && e.file_type().is_dir() {
+                if let Some(name) = e.file_name().to_str() {
+                    if name.eq_ignore_ascii_case("exif_map_clean")
+                        || name.eq_ignore_ascii_case("exif_map_edited")
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file())
         .map(|e| e.into_path())
@@ -2503,14 +2760,28 @@ mod tests {
         assert!(r_ok_post.to_ascii_lowercase().contains("x-content-type-options: nosniff"));
         assert!(r_ok_post.to_ascii_lowercase().contains("cache-control: no-store"));
 
-        let r_ok_get = send_raw_http(
+        let r_get_no_token = send_raw_http(
             port,
             format!("GET /api/photos HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_get_no_token.starts_with("HTTP/1.1 401"));
+
+        let r_ok_get = send_raw_http(
+            port,
+            format!("GET /api/photos HTTP/1.1\r\nHost: localhost:{port}\r\nX-Exif-Map-Token: {token}\r\nConnection: close\r\n\r\n"),
         )
         .await;
         assert!(r_ok_get.starts_with("HTTP/1.1 200"));
         assert!(r_ok_get.to_ascii_lowercase().contains("x-content-type-options: nosniff"));
         assert!(r_ok_get.to_ascii_lowercase().contains("cache-control: no-store"));
+
+        let r_index_evil_host = send_raw_http(
+            port,
+            format!("GET / HTTP/1.1\r\nHost: evil.com:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_index_evil_host.starts_with("HTTP/1.1 403"));
 
         let r_index = send_raw_http(
             port,
@@ -2696,11 +2967,20 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        // 1. Mặc định phải là chế độ chỉ lưu RAM (persistDisk: false) và báo rõ còn tệp trên đĩa
-        let r_status = send_raw_http(
+        // 1. GET /api/ocr/cache/status thiếu token -> 401; đủ token -> trả trạng thái chỉ lưu RAM & báo rõ còn tệp trên đĩa
+        let r_status_unauth = send_raw_http(
             port,
             format!(
                 "GET /api/ocr/cache/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r_status_unauth.starts_with("HTTP/1.1 401"));
+
+        let r_status = send_raw_http(
+            port,
+            format!(
+                "GET /api/ocr/cache/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Exif-Map-Token: {token}\r\nConnection: close\r\n\r\n"
             ),
         )
         .await;
@@ -2755,7 +3035,7 @@ mod tests {
         let r_photos = send_raw_http(
             port,
             format!(
-                "GET /api/photos HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                "GET /api/photos HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Exif-Map-Token: {token}\r\nConnection: close\r\n\r\n"
             ),
         )
         .await;
@@ -2766,7 +3046,7 @@ mod tests {
         let r_search = send_raw_http(
             port,
             format!(
-                "GET /api/search?q=012345678901 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                "GET /api/search?q=012345678901 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Exif-Map-Token: {token}\r\nConnection: close\r\n\r\n"
             ),
         )
         .await;
@@ -2776,7 +3056,7 @@ mod tests {
         let r_ocr_st = send_raw_http(
             port,
             format!(
-                "GET /api/ocr/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                "GET /api/ocr/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Exif-Map-Token: {token}\r\nConnection: close\r\n\r\n"
             ),
         )
         .await;
@@ -2820,6 +3100,136 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_capabilities_endpoint_returns_tool_flags() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = generate_random_token();
+        let app = build_router(AppState::new(port, token.clone()));
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let r_unauth = send_raw_http(
+            port,
+            format!(
+                "GET /api/capabilities HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r_unauth.starts_with("HTTP/1.1 401"));
+
+        let resp = send_raw_http(
+            port,
+            format!(
+                "GET /api/capabilities HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Exif-Map-Token: {token}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"));
+        assert!(resp.contains("\"exiftoolAvailable\":"));
+        assert!(resp.contains("\"ffmpegAvailable\":"));
+        assert!(resp.contains("\"localOnly\":true"));
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_ocr_start_concurrent_posts_only_run_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = generate_random_token();
+        let state = AppState::new(port, token.clone());
+        let tmp_dir = env::temp_dir().join(format!("exif_map_ocr_race_{}", next_unique_id("r")));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let img_path = tmp_dir.join("cached.jpg");
+        fs::write(&img_path, b"dummy").unwrap();
+        if let Ok(mut cache) = state.ocr_cache.write() {
+            cache.insert(&img_path, "Cached text".to_string());
+        }
+        if let Ok(mut photos) = state.photos.write() {
+            photos.push(IndexedPhoto {
+                id: "race-0".to_string(),
+                disk_path: img_path.clone(),
+                record: PhotoRecord {
+                    id: "race-0".to_string(),
+                    filename: "cached.jpg".to_string(),
+                    path: "cached.jpg".to_string(),
+                    size_bytes: 5,
+                    thumb_url: "/api/photo/race-0".to_string(),
+                    lat: None,
+                    lon: None,
+                    altitude: None,
+                    datetime: None,
+                    camera_make: None,
+                    camera_model: None,
+                    focal_length: None,
+                    f_number: None,
+                    iso: None,
+                    ocr_text: None,
+                    ocr_status: "pending".to_string(),
+                },
+            });
+        }
+        let state_check = state.clone();
+        let app = build_router(state);
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let req = format!(
+            "POST /api/ocr/start HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Exif-Map-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (r1, r2) = tokio::join!(
+            send_raw_http(port, req.clone()),
+            send_raw_http(port, req)
+        );
+        assert!(r1.starts_with("HTTP/1.1 202"));
+        assert!(r2.starts_with("HTTP/1.1 202"));
+
+        // Đợi tác vụ nền xử lý ảnh cached hoàn tất và xác nhận done không bị cộng đôi thành 2
+        for _ in 0..30 {
+            if !state_check.ocr_progress.read().unwrap().running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let prog = state_check.ocr_progress.read().unwrap().clone();
+        assert_eq!(prog.total, 1);
+        assert!(prog.done <= 1, "Hai POST song song không được cộng trùng tiến độ: done={}", prog.done);
+
+        server_handle.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_collect_image_paths_skips_output_directories() {
+        let dir = env::temp_dir().join(format!("exif_map_skip_out_{}", next_unique_id("s")));
+        fs::create_dir_all(dir.join("exif_map_clean")).unwrap();
+        fs::create_dir_all(dir.join("exif_map_edited")).unwrap();
+        fs::create_dir_all(dir.join("album")).unwrap();
+
+        fs::write(dir.join("orig.jpg"), b"1").unwrap();
+        fs::write(dir.join("album/sub.heic"), b"2").unwrap();
+        fs::write(dir.join("exif_map_clean/orig_clean.jpg"), b"3").unwrap();
+        fs::write(dir.join("exif_map_edited/orig_exif.jpg"), b"4").unwrap();
+
+        let found = collect_image_paths(&dir);
+        assert_eq!(found.len(), 2, "Phải bỏ qua exif_map_clean và exif_map_edited: {:?}", found);
+        assert!(found.iter().all(|p| !p.to_string_lossy().contains("exif_map_clean")));
+        assert!(found.iter().all(|p| !p.to_string_lossy().contains("exif_map_edited")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_content_disposition_rfc5987_vietnamese() {
+        let header = build_content_disposition("Ảnh Hà Nội 2026.jpg");
+        assert!(header.starts_with("attachment; filename=\""));
+        assert!(header.contains("filename*=UTF-8''"));
+        assert!(header.contains("%E1%BA%A2nh"));
     }
 
     #[test]

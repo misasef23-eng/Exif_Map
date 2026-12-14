@@ -28,6 +28,14 @@
       background: #aadaff;
     }
 
+    #map.map-offline-grid {
+      background-color: #f1f5f9;
+      background-image:
+        linear-gradient(to right, rgba(148, 163, 184, 0.22) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(148, 163, 184, 0.22) 1px, transparent 1px);
+      background-size: 36px 36px;
+    }
+
     /* Apple Photos–Style Photo Stack Marker */
     .apple-pin-wrap {
       position: relative;
@@ -187,6 +195,7 @@
       <button data-layer="street" type="button" class="layer-btn px-3 py-1.5 text-xs font-medium rounded-xl text-slate-700 hover:bg-white/80 transition">Đường phố</button>
       <button data-layer="satellite" type="button" class="layer-btn px-3 py-1.5 text-xs font-medium rounded-xl text-slate-700 hover:bg-white/80 transition">Vệ tinh</button>
       <button data-layer="dark" type="button" class="layer-btn px-3 py-1.5 text-xs font-medium rounded-xl text-slate-700 hover:bg-white/80 transition">Tối giản</button>
+      <button data-layer="offline" type="button" title="Tắt hoàn toàn tải bản đồ nền từ Esri (không gửi IP hay vùng tọa độ ra internet)" class="layer-btn px-3 py-1.5 text-xs font-medium rounded-xl text-emerald-700 hover:bg-emerald-50 transition">Ngoại tuyến</button>
     </div>
 
     <!-- Right Action Pills -->
@@ -352,6 +361,29 @@
         </div>
       </div>
 
+      <!-- Checklist đánh giá rủi ro tự động (Xanh lá = Đã đảm bảo, Đỏ = Thiếu / Cần lưu ý) -->
+      <div id="riskChecklistCard" class="rounded-xl border border-slate-200/85 bg-white/85 overflow-hidden shadow-2xs">
+        <div class="px-2.5 py-2 flex items-center justify-between gap-1.5 hover:bg-slate-50/90 transition">
+          <button id="btnToggleRiskChecklist" type="button" aria-expanded="true" class="flex-1 min-w-0 flex items-center justify-between gap-1.5 text-left">
+            <span class="inline-flex items-center gap-1.5 min-w-0">
+              <i data-lucide="shield-check" class="w-3.5 h-3.5 text-slate-700 shrink-0"></i>
+              <span class="text-[11px] font-bold text-slate-800 truncate">Checklist đánh giá rủi ro</span>
+            </span>
+            <span class="inline-flex items-center gap-1 shrink-0">
+              <span id="riskChecklistSummaryBadge" class="px-1.5 py-0.5 rounded-full text-[10px] font-semibold border bg-slate-100 text-slate-700 border-slate-200">Đang kiểm tra...</span>
+              <i id="riskChecklistChevron" data-lucide="chevron-down" class="w-3.5 h-3.5 text-slate-400 transition-transform duration-150"></i>
+            </span>
+          </button>
+          <button id="btnRefreshCapabilities" type="button" title="Kiểm tra lại ngay trạng thái exiftool, ffmpeg và cache OCR (không cần khởi động lại app)" class="w-5 h-5 inline-flex items-center justify-center rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-500 hover:text-slate-800 shrink-0 transition">
+            <i data-lucide="refresh-cw" class="w-3 h-3"></i>
+          </button>
+        </div>
+        <div id="riskChecklistBody" class="px-2.5 pb-2.5 pt-1 border-t border-slate-100 space-y-1.5">
+          <p class="text-[10px] text-slate-500 leading-snug">Tự động cập nhật khi thao tác: <span class="font-semibold text-emerald-700">Xanh lá</span> = đã đảm bảo, <span class="font-semibold text-rose-700">Đỏ</span> = thiếu / rủi ro, <span class="font-semibold text-slate-600">Xám</span> = chưa kiểm tra.</p>
+          <div id="sidebarRiskChecklistItems" class="space-y-1"></div>
+        </div>
+      </div>
+
       <div class="space-y-1.5 pt-1 border-t border-slate-200/70">
         <label class="flex items-center gap-1.5 text-[10px] text-slate-600 cursor-pointer" title="Vẽ lại pixel thuần (chấp nhận nén nhẹ) để đảm bảo sạch 100% mọi metadata ẩn (EXIF/XMP/IPTC/MakerNote) cho ảnh nhạy cảm">
           <input id="batchStripReencode" type="checkbox" checked class="w-3.5 h-3.5 accent-rose-600 rounded cursor-pointer" />
@@ -494,7 +526,17 @@
               <button id="btnDetailCopyImage" type="button" title="Sao chép tệp ảnh kèm 100% metadata EXIF vào clipboard (Cmd+V / Ctrl+V để dán)" class="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 transition">
                 <i data-lucide="clipboard-copy" class="w-4 h-4"></i> Copy ảnh
               </button>
-              <div class="w-full space-y-1.5 pt-1">
+              <div class="w-full space-y-2 pt-1">
+                <div id="detailRiskChecklistBox" class="rounded-xl border border-slate-200 bg-slate-50/80 p-2.5 space-y-1.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-800">
+                      <i data-lucide="clipboard-check" class="w-3.5 h-3.5 text-slate-700"></i>
+                      <span>Checklist rủi ro cho ảnh này</span>
+                    </span>
+                    <span id="detailRiskBadge" class="px-1.5 py-0.5 rounded-full text-[10px] font-semibold border bg-slate-100 text-slate-700 border-slate-200"></span>
+                  </div>
+                  <div id="detailRiskChecklistItems" class="space-y-1"></div>
+                </div>
                 <label class="flex items-center gap-1.5 text-[11px] text-slate-600 cursor-pointer" title="Vẽ lại pixel thuần (chấp nhận nén nhẹ) để đảm bảo xóa sạch 100% EXIF/XMP/IPTC/MakerNote cho ảnh nhạy cảm">
                   <input id="detailStripReencode" type="checkbox" checked class="w-3.5 h-3.5 accent-rose-600 rounded cursor-pointer" />
                   <span>Xóa tuyệt đối (Re-encode pixel — sạch 100% metadata cho ảnh nhạy cảm)</span>
@@ -686,6 +728,18 @@
 
       <!-- Body -->
       <div class="flex-1 overflow-y-auto custom-scroll p-5 space-y-4">
+        <!-- Video Risk Checklist -->
+        <div id="videoRiskChecklistBox" class="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <span class="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800">
+              <i data-lucide="shield-check" class="w-4 h-4 text-slate-700"></i>
+              <span>Checklist đánh giá rủi ro Video</span>
+            </span>
+            <span id="videoRiskBadge" class="px-2 py-0.5 rounded-full text-[10px] font-semibold border bg-slate-100 text-slate-700 border-slate-200"></span>
+          </div>
+          <div id="videoRiskChecklistItems" class="grid grid-cols-1 sm:grid-cols-2 gap-1.5"></div>
+        </div>
+
         <!-- Pane 1: Browser Pure-JS Lossless ISO-BMFF -->
         <div id="videoBrowserPane" class="space-y-4">
           <div id="videoDropZone" class="border-2 border-dashed border-indigo-300 bg-indigo-50/40 rounded-2xl p-5 text-center cursor-pointer hover:border-indigo-500 hover:bg-indigo-50/80 transition">
@@ -1103,7 +1157,13 @@
       basemap: 'topo',
       showRoute: false,
       mapPickMode: false,
-      serverHasExiftool: null
+      serverHasExiftool: null,
+      serverHasFfmpeg: null,
+      serverExiftoolWarning: null,
+      serverOs: null,
+      serverReachable: false,
+      capabilitiesKnown: false,
+      videoLastInspect: null
     };
 
     let map = null;
@@ -1540,19 +1600,37 @@
 
     function setBasemap(key) {
       state.basemap = key;
-      const cfg = BASEMAPS[key] || BASEMAPS.topo;
-      if (currentTileLayer) map.removeLayer(currentTileLayer);
-      currentTileLayer = L.tileLayer(cfg.url, {
-        attribution: cfg.attr,
-        maxZoom: 18
-      }).addTo(map);
+      const mapEl = document.getElementById('map');
+      if (currentTileLayer) {
+        map.removeLayer(currentTileLayer);
+        currentTileLayer = null;
+      }
+      if (key === 'offline') {
+        if (mapEl) mapEl.classList.add('map-offline-grid');
+      } else {
+        if (mapEl) mapEl.classList.remove('map-offline-grid');
+        const cfg = BASEMAPS[key] || BASEMAPS.topo;
+        currentTileLayer = L.tileLayer(cfg.url, {
+          attribution: cfg.attr,
+          maxZoom: 18
+        }).addTo(map);
+      }
 
       document.querySelectorAll('.layer-btn').forEach((btn) => {
         const active = btn.dataset.layer === key;
-        btn.className = active
-          ? 'layer-btn px-3 py-1.5 text-xs font-semibold rounded-xl bg-slate-900 text-white shadow-xs transition'
-          : 'layer-btn px-3 py-1.5 text-xs font-medium rounded-xl text-slate-700 hover:bg-white/80 transition';
+        if (btn.dataset.layer === 'offline') {
+          btn.className = active
+            ? 'layer-btn px-3 py-1.5 text-xs font-semibold rounded-xl bg-emerald-700 text-white shadow-xs transition'
+            : 'layer-btn px-3 py-1.5 text-xs font-medium rounded-xl text-emerald-700 hover:bg-emerald-50 transition';
+        } else {
+          btn.className = active
+            ? 'layer-btn px-3 py-1.5 text-xs font-semibold rounded-xl bg-slate-900 text-white shadow-xs transition'
+            : 'layer-btn px-3 py-1.5 text-xs font-medium rounded-xl text-slate-700 hover:bg-white/80 transition';
+        }
       });
+      if (typeof renderSidebarRiskChecklist === 'function') {
+        renderSidebarRiskChecklist();
+      }
     }
 
     function buildPhotoClusters(gpsPhotos) {
@@ -1741,6 +1819,7 @@
 
       renderPhotoList();
       renderMap(shouldFitMap);
+      renderAllRiskChecklists();
       if (window.lucide) lucide.createIcons();
     }
 
@@ -1876,6 +1955,7 @@
       document.getElementById('editOutputName').value = `${stem}_exif`;
       document.getElementById('mosaicOutputName').value = `${stem}_mosaic`;
       updateDetailFormatStripNotice(p);
+      renderDetailRiskChecklist(p);
       resetMosaicState();
       setDetailMode('view');
 
@@ -2407,6 +2487,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ folder })
         });
+        state.serverReachable = true;
         const exiftoolHdr = res.headers.get('X-Exif-Map-Exiftool');
         if (exiftoolHdr !== null) {
           state.serverHasExiftool = exiftoolHdr === 'true';
@@ -2485,13 +2566,16 @@
     }
 
     let ocrCacheState = {
+      known: false,
       persistDisk: false,
       mode: 'memory',
       entriesCount: 0,
       cachePath: '',
       keyStorage: 'ChaCha20-Poly1305',
       diskFileExists: false,
-      legacyPlaintextFound: false
+      legacyPlaintextFound: false,
+      legacyPlaintextPaths: [],
+      legacyFileName: '.exif_map_ocr_cache.json'
     };
     let ocrNoticePinned = false;
     let ocrNoticeHideTimer = null;
@@ -2523,7 +2607,7 @@
         return {
           tone: 'rose',
           title: 'Xóa sạch chữ OCR (RAM + danh sách ảnh + đĩa)',
-          body: 'Xóa sạch toàn bộ cache trên RAM, xóa chữ OCR đang hiển thị trong danh sách ảnh/tìm kiếm, dừng ngay đợt OCR đang chạy và xóa tệp ocr_cache.enc trên đĩa. Lưu ý: khóa mã hóa trong Keychain/DPAPI vẫn được giữ lại (không chứa dữ liệu ảnh, giúp lần sau bật đỡ hỏi quyền lại).'
+          body: 'Xóa sạch toàn bộ cache trên RAM, xóa chữ OCR đang hiển thị trong danh sách ảnh/tìm kiếm, dừng sau ảnh đang xử lý dở (kết quả dở dang sẽ bị hủy, không lưu) và xóa tệp ocr_cache.enc trên đĩa. Lưu ý: khóa mã hóa trong Keychain/DPAPI vẫn được giữ lại (không chứa dữ liệu ảnh, giúp lần sau bật đỡ hỏi quyền lại).'
         };
       }
       return {
@@ -2587,7 +2671,7 @@
 
     function renderOcrCacheStatus(st) {
       if (!st) return;
-      ocrCacheState = { ...ocrCacheState, ...st };
+      ocrCacheState = { ...ocrCacheState, ...st, known: true };
       const toggle = document.getElementById('ocrPersistToggle');
       const badge = document.getElementById('ocrCacheModeBadge');
       const leftoverBox = document.getElementById('ocrDiskLeftoverBox');
@@ -2613,17 +2697,27 @@
       if (legacyBox) {
         legacyBox.classList.toggle('hidden', !st.legacyPlaintextFound);
       }
+      renderSidebarRiskChecklist();
     }
 
     async function refreshOcrCacheStatus() {
-      if (window.location.protocol !== 'http:' && window.location.protocol !== 'https:') return;
+      if (window.location.protocol !== 'http:' && window.location.protocol !== 'https:') {
+        ocrCacheState = { ...ocrCacheState, known: false };
+        renderSidebarRiskChecklist();
+        return;
+      }
       try {
         const res = await apiFetch('/api/ocr/cache/status');
-        if (!res.ok) return;
+        if (!res.ok) {
+          ocrCacheState = { ...ocrCacheState, known: false };
+          renderSidebarRiskChecklist();
+          return;
+        }
         const st = await res.json();
         renderOcrCacheStatus(st);
       } catch (_e) {
-        // Bỏ qua khi đang mở ngoại tuyến không có Rust server
+        ocrCacheState = { ...ocrCacheState, known: false };
+        renderSidebarRiskChecklist();
       }
     }
 
@@ -2677,7 +2771,10 @@
           : data.diskFileExists
             ? 'Đã chuyển về Chỉ lưu RAM. Lưu ý: tệp ocr_cache.enc cũ vẫn còn trên đĩa (bấm "Xóa file đĩa" nếu muốn xóa sạch).'
             : 'Đã chuyển về Chỉ lưu RAM và không còn tệp cache nào trên ổ cứng.';
-        showToast(toastMsg, 5200);
+        if (data.corruptBackupPath) {
+          toastMsg = `Tệp cache cũ bị hỏng nên đã sao lưu sang ${data.corruptBackupPath} và tạo cache mã hóa mới.`;
+        }
+        showToast(toastMsg, 5800);
       } catch (_err) {
         toggle.checked = !wantPersist;
         showToast('Không kết nối được Rust local server để đổi chế độ cache OCR.');
@@ -2687,9 +2784,12 @@
     }
 
     async function handleClearOcrCache(removeLegacy = false) {
+      const legacyPaths = (ocrCacheState && Array.isArray(ocrCacheState.legacyPlaintextPaths) && ocrCacheState.legacyPlaintextPaths.length)
+        ? ocrCacheState.legacyPlaintextPaths.map((p) => `- ${p}`).join('\n')
+        : '- .exif_map_ocr_cache.json (trong thư mục chạy lệnh / thư mục ảnh)';
       const msg = removeLegacy
-        ? 'Xóa tệp cache cũ không mã hóa (.exif_map_ocr_cache.json) và xóa sạch toàn bộ dữ liệu OCR hiện tại?'
-        : 'Xóa sạch toàn bộ dữ liệu OCR (cache RAM, chữ OCR trong danh sách ảnh, dừng đợt OCR đang chạy và xóa tệp ocr_cache.enc trên đĩa)? Lưu ý: khóa trong Keychain/DPAPI vẫn giữ lại cho lần bật sau.';
+        ? `Xóa các tệp cache cũ không mã hóa sau đây và dọn sạch toàn bộ dữ liệu OCR hiện tại?\n\n${legacyPaths}`
+        : 'Xóa sạch toàn bộ dữ liệu OCR (cache RAM, chữ OCR trong danh sách ảnh, dừng sau ảnh đang xử lý dở và xóa tệp ocr_cache.enc trên đĩa)? Lưu ý: khóa trong Keychain/DPAPI vẫn giữ lại cho lần bật sau.';
       if (!window.confirm(msg)) return;
       try {
         const res = await apiFetch('/api/ocr/cache/clear', {
@@ -2731,7 +2831,7 @@
           ? 'Đã xóa tệp cache cũ không mã hóa và dọn sạch toàn bộ dữ liệu OCR.'
           : 'Đã xóa sạch toàn bộ dữ liệu OCR trên RAM, danh sách ảnh và ổ cứng (khóa Keychain/DPAPI vẫn giữ lại).';
         if (data.clearedWhileOcrRunning) {
-          toastText += ' Đợt OCR đang chạy đã được dừng ngay.';
+          toastText += ' Đợt OCR đang chạy sẽ dừng sau ảnh hiện tại (kết quả dở dang bị hủy).';
         }
         showToast(toastText, 5200);
       } catch (_err) {
@@ -2788,6 +2888,417 @@
       }
     }
 
+    // =========================================================================
+    // 10b. Risk Self-Assessment Checklist (Green = Ensured, Red = Missing/Risk)
+    // =========================================================================
+    function getInstallHintForTool(tool) {
+      const os = state.serverOs || (navigator.userAgent.includes('Mac') ? 'macos' : navigator.userAgent.includes('Win') ? 'windows' : 'linux');
+      if (tool === 'exiftool') {
+        if (os === 'windows') return 'winget install OliverBetz.ExifTool';
+        if (os === 'linux') return 'sudo apt install libimage-exiftool-perl';
+        return 'brew install exiftool';
+      }
+      if (os === 'windows') return 'winget install Gyan.FFmpeg';
+      if (os === 'linux') return 'sudo apt install ffmpeg';
+      return 'brew install ffmpeg';
+    }
+
+    function renderChecklistItems(containerEl, badgeEl, items) {
+      if (!containerEl) return;
+      containerEl.textContent = '';
+      let okCount = 0;
+      let riskCount = 0;
+      let unknownCount = 0;
+
+      for (const item of items) {
+        const status = item.status || (item.ok ? 'ok' : 'risk');
+        if (status === 'ok') okCount += 1;
+        else if (status === 'unknown') unknownCount += 1;
+        else riskCount += 1;
+
+        const row = document.createElement('div');
+        row.className = status === 'ok'
+          ? 'flex items-start gap-2 rounded-lg border px-2 py-1.5 bg-emerald-50/90 border-emerald-200 text-emerald-950'
+          : status === 'unknown'
+            ? 'flex items-start gap-2 rounded-lg border px-2 py-1.5 bg-slate-100/90 border-slate-200 text-slate-800'
+            : 'flex items-start gap-2 rounded-lg border px-2 py-1.5 bg-rose-50/95 border-rose-200 text-rose-950';
+
+        const dot = document.createElement('span');
+        dot.className = status === 'ok'
+          ? 'mt-0.5 w-4 h-4 rounded-full bg-emerald-600 text-white text-[10px] font-bold inline-flex items-center justify-center shrink-0'
+          : status === 'unknown'
+            ? 'mt-0.5 w-4 h-4 rounded-full bg-slate-400 text-white text-[10px] font-bold inline-flex items-center justify-center shrink-0'
+            : 'mt-0.5 w-4 h-4 rounded-full bg-rose-600 text-white text-[10px] font-bold inline-flex items-center justify-center shrink-0';
+        dot.textContent = status === 'ok' ? '✓' : status === 'unknown' ? '?' : '!';
+
+        const content = document.createElement('div');
+        content.className = 'min-w-0 leading-snug';
+
+        const title = document.createElement('p');
+        title.className = status === 'ok'
+          ? 'text-[10px] font-bold text-emerald-900'
+          : status === 'unknown'
+            ? 'text-[10px] font-bold text-slate-800'
+            : 'text-[10px] font-bold text-rose-900';
+        title.textContent = item.title;
+
+        const detail = document.createElement('p');
+        detail.className = status === 'ok'
+          ? 'text-[10px] text-emerald-800/90 mt-0.5'
+          : status === 'unknown'
+            ? 'text-[10px] text-slate-600 mt-0.5'
+            : 'text-[10px] text-rose-800/90 mt-0.5';
+        detail.textContent = item.detail;
+
+        content.appendChild(title);
+        content.appendChild(detail);
+        row.appendChild(dot);
+        row.appendChild(content);
+        containerEl.appendChild(row);
+      }
+
+      if (badgeEl) {
+        if (riskCount === 0 && unknownCount === 0) {
+          badgeEl.className = 'px-1.5 py-0.5 rounded-full text-[10px] font-semibold border bg-emerald-100 text-emerald-800 border-emerald-200';
+          badgeEl.textContent = `${okCount}/${items.length} Đảm bảo`;
+        } else if (riskCount > 0) {
+          badgeEl.className = 'px-1.5 py-0.5 rounded-full text-[10px] font-semibold border bg-rose-100 text-rose-800 border-rose-200';
+          badgeEl.textContent = unknownCount > 0
+            ? `${okCount}/${items.length} · ${riskCount} rủi ro · ${unknownCount} chưa rõ`
+            : `${okCount}/${items.length} · ${riskCount} rủi ro`;
+        } else {
+          badgeEl.className = 'px-1.5 py-0.5 rounded-full text-[10px] font-semibold border bg-slate-100 text-slate-700 border-slate-200';
+          badgeEl.textContent = `${okCount}/${items.length} · ${unknownCount} chưa rõ`;
+        }
+      }
+    }
+
+    function renderSidebarRiskChecklist() {
+      const container = document.getElementById('sidebarRiskChecklistItems');
+      const badge = document.getElementById('riskChecklistSummaryBadge');
+      if (!container) return;
+
+      const isHttp = window.location.protocol === 'http:' || window.location.protocol === 'https:';
+      const batchReencode = Boolean(document.getElementById('batchStripReencode')?.checked);
+      const targets = typeof getBatchStripTargets === 'function' ? getBatchStripTargets() : [];
+      const specialTargets = targets.filter((p) => isExiftoolPreferredFormat(p.filename));
+      const isOfflineMap = state.basemap === 'offline';
+
+      const exifStatus = !isHttp
+        ? 'risk'
+        : !state.capabilitiesKnown && state.serverHasExiftool === null
+          ? 'unknown'
+          : state.serverHasExiftool === true
+            ? 'ok'
+            : 'risk';
+
+      const ffmpegStatus = !isHttp
+        ? 'risk'
+        : !state.capabilitiesKnown && state.serverHasFfmpeg === null
+          ? 'unknown'
+          : state.serverHasFfmpeg === true
+            ? 'ok'
+            : 'risk';
+
+      const ocrModeStatus = !ocrCacheState.known
+        ? 'unknown'
+        : (!ocrCacheState.persistDisk && !ocrCacheState.diskFileExists)
+          ? 'ok'
+          : 'risk';
+
+      const legacyStatus = !ocrCacheState.known
+        ? 'unknown'
+        : !ocrCacheState.legacyPlaintextFound
+          ? 'ok'
+          : 'risk';
+
+      const items = [
+        {
+          status: 'ok',
+          title: 'Không sửa tệp gốc (Non-destructive)',
+          detail: 'Mọi bản xóa EXIF, sửa metadata hay che mờ đều lưu sang bản sao mới (chống symlink).'
+        },
+        {
+          status: isOfflineMap ? 'ok' : 'risk',
+          title: isOfflineMap
+            ? 'Bản đồ Ngoại tuyến 100% (không gọi máy chủ ngoài)'
+            : 'Bản đồ nền đang tải tile từ Esri (bên thứ ba)',
+          detail: isOfflineMap
+            ? 'Đã tắt tải bản đồ nền — không gửi IP hay vùng tọa độ GPS tới bên thứ ba.'
+            : 'server.arcgisonline.com thấy IP và vùng bản đồ bạn đang xem. Bấm nút "Ngoại tuyến" trên thanh bản đồ để tắt.'
+        },
+        {
+          status: batchReencode ? 'ok' : 'risk',
+          title: batchReencode ? 'Đang bật Xóa tuyệt đối (Re-encode)' : 'Đang tắt Re-encode (dùng chế độ Lossless)',
+          detail: batchReencode
+            ? 'Vẽ lại pixel thuần — sạch 100% EXIF, XMP, IPTC, MakerNote cho ảnh nhạy cảm.'
+            : 'Chế độ lossless giữ nguyên chất lượng nhưng dễ sót/lỗi nếu ảnh là HEIC/TIFF/AVIF mà thiếu exiftool.'
+        },
+        {
+          status: exifStatus,
+          title: exifStatus === 'ok'
+            ? 'Đã cài exiftool >= 12.24 (hỗ trợ HEIC / TIFF / AVIF)'
+            : exifStatus === 'unknown'
+              ? 'Chưa kiểm tra trạng thái exiftool'
+              : state.serverExiftoolWarning
+                ? 'Phát hiện exiftool bản cũ (< 12.24 — đã chặn vì CVE-2021-22204)'
+                : !isHttp || !state.serverReachable
+                  ? 'Chưa kết nối Rust local server (không có exiftool)'
+                  : 'Máy chưa cài exiftool',
+          detail: exifStatus === 'ok'
+            ? 'Hỗ trợ xóa lossless sạch EXIF/XMP/IPTC cả trên ảnh iPhone HEIC, TIFF và AVIF.'
+            : exifStatus === 'unknown'
+              ? 'Đang chờ phản hồi từ /api/capabilities (hoặc bấm nút làm mới ↻ bên trên).'
+              : state.serverExiftoolWarning
+                ? state.serverExiftoolWarning
+                : !isHttp || !state.serverReachable
+                  ? 'Chạy qua Rust server cục bộ để có hậu kiểm fail-closed và hỗ trợ exiftool.'
+                  : `Xóa lossless HEIC/TIFF/AVIF có thể bị chặn. Cài: ${getInstallHintForTool('exiftool')} rồi bấm ↻.`
+        },
+        {
+          status: ffmpegStatus,
+          title: ffmpegStatus === 'ok'
+            ? 'Đã cài ffmpeg (Video fail-closed & cắt track ẩn)'
+            : ffmpegStatus === 'unknown'
+              ? 'Chưa kiểm tra trạng thái ffmpeg'
+              : !isHttp || !state.serverReachable
+                ? 'Chưa kết nối server để dùng ffmpeg'
+                : 'Máy chưa cài ffmpeg',
+          detail: ffmpegStatus === 'ok'
+            ? 'Cắt sạch track GPS/timecode ẩn (tmcd, gpmd, mebx) và hỗ trợ xuất MP4/MKV/WebM/AVI.'
+            : ffmpegStatus === 'unknown'
+              ? 'Đang chờ phản hồi từ /api/capabilities.'
+              : `Video có track telemetry ẩn sẽ bị từ chối xuất (fail-closed) cho tới khi cài: ${getInstallHintForTool('ffmpeg')}.`
+        },
+        {
+          status: ocrModeStatus,
+          title: ocrModeStatus === 'unknown'
+            ? 'Chưa kiểm tra trạng thái Cache OCR'
+            : ocrModeStatus === 'ok'
+              ? 'Cache OCR chỉ trên RAM (Zero-disk)'
+              : !ocrCacheState.persistDisk && ocrCacheState.diskFileExists
+                ? 'Còn tệp ocr_cache.enc thừa trên ổ cứng'
+                : 'Đang lưu cache OCR mã hóa trên ổ cứng',
+          detail: ocrModeStatus === 'unknown'
+            ? (isHttp ? 'Đang hỏi máy chủ cục bộ — không đánh dấu xanh khi chưa xác minh.' : 'Đang mở tệp HTML ngoại tuyến nên chưa xác minh được trạng thái ổ cứng của server.')
+            : ocrModeStatus === 'ok'
+              ? 'Không ghi chữ nhạy cảm (CCCD, tài liệu) ra đĩa; tắt server là sạch 100%.'
+              : !ocrCacheState.persistDisk && ocrCacheState.diskFileExists
+                ? 'Đã về chế độ Chỉ RAM nhưng tệp ocr_cache.enc cũ vẫn nằm trên đĩa — bấm "Xóa file đĩa" để dọn sạch.'
+                : 'Mã hóa AEAD chống sao lưu/cloud/user khác, nhưng KHÔNG chống mã độc chạy cùng tài khoản máy.'
+        },
+        {
+          status: legacyStatus,
+          title: legacyStatus === 'unknown'
+            ? 'Chưa kiểm tra tệp cache cũ (.exif_map_ocr_cache.json)'
+            : legacyStatus === 'ok'
+              ? 'Không có file cache cũ không mã hóa'
+              : 'Phát hiện tệp .exif_map_ocr_cache.json không mã hóa',
+          detail: legacyStatus === 'unknown'
+            ? 'Chưa kết nối được máy chủ cục bộ để quét tệp văn bản thuần cũ.'
+            : legacyStatus === 'ok'
+              ? 'Không phát hiện tệp văn bản thuần cũ ở thư mục chạy lệnh hay thư mục ảnh.'
+              : 'Tệp cũ lưu chữ OCR dạng đọc trực tiếp được — hãy bấm "Xóa file cũ" ngay.'
+        }
+      ];
+
+      if (!batchReencode && state.serverHasExiftool !== true && specialTargets.length > 0) {
+        items.push({
+          status: 'risk',
+          title: `${specialTargets.length}/${targets.length} ảnh HEIC/TIFF/AVIF có rủi ro khi xóa hàng loạt`,
+          detail: 'Bạn đang tắt Re-encode và máy chưa có exiftool — hãy bật lại Re-encode hoặc cài exiftool trước khi xuất.'
+        });
+      }
+
+      renderChecklistItems(container, badge, items);
+    }
+
+    function renderDetailRiskChecklist(photo) {
+      const container = document.getElementById('detailRiskChecklistItems');
+      const badge = document.getElementById('detailRiskBadge');
+      if (!container || !photo) return;
+
+      const hasGps = photo.lat !== null && photo.lon !== null;
+      const hasOcrText = Boolean(photo.ocrText && photo.ocrText.trim());
+      const ocrChecked = photo.ocrStatus === 'done' || photo.ocrStatus === 'cached';
+      const detailReencode = Boolean(document.getElementById('detailStripReencode')?.checked);
+      const isSpecial = isExiftoolPreferredFormat(photo.filename);
+      const isServer = isRustServerPhoto(photo);
+      const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent || '');
+
+      let stripStatus = 'ok';
+      let stripTitle = 'Đường xóa metadata cho ảnh này đã đảm bảo';
+      let stripDetail = detailReencode
+        ? 'Đang bật Re-encode pixel thuần — xóa sạch 100% EXIF, XMP, IPTC, MakerNote.'
+        : isServer && state.serverHasExiftool === true
+          ? 'Máy có exiftool >= 12.24 + hậu kiểm fail-closed — xóa lossless sạch toàn diện.'
+          : 'Định dạng JPEG/PNG/WebP có bộ lọc whitelist chuẩn + hậu kiểm sạch EXIF/XMP.';
+
+      if (isSpecial && !detailReencode && !state.capabilitiesKnown && state.serverHasExiftool === null) {
+        stripStatus = 'unknown';
+        stripTitle = 'Chưa kiểm tra được trạng thái exiftool cho ảnh HEIC/TIFF/AVIF';
+        stripDetail = 'Đang chờ phản hồi từ máy chủ cục bộ — bật Re-encode hoặc bấm làm mới ↻ để xác minh.';
+      } else if (isSpecial && !detailReencode && state.serverHasExiftool !== true) {
+        stripStatus = 'risk';
+        stripTitle = state.serverExiftoolWarning
+          ? 'exiftool bản cũ (< 12.24) bị từ chối cho ảnh HEIC/TIFF/AVIF'
+          : 'Thiếu exiftool cho ảnh HEIC/TIFF/AVIF (khi tắt Re-encode)';
+        stripDetail = state.serverExiftoolWarning
+          ? state.serverExiftoolWarning
+          : `Xóa lossless có thể bị chặn hoặc sót XMP/IPTC. Hãy bật Re-encode hoặc cài: ${getInstallHintForTool('exiftool')}.`;
+      } else if (isSpecial && detailReencode && !isServer && !isSafari) {
+        stripStatus = 'risk';
+        stripTitle = 'Trình duyệt hiện tại có thể không giải mã được HEIC/TIFF/AVIF';
+        stripDetail = 'Hãy mở bằng Safari (macOS) hoặc chạy qua Rust local server + exiftool.';
+      }
+
+      const items = [
+        {
+          ok: true,
+          title: 'Ảnh gốc được giữ nguyên 100%',
+          detail: 'Xuất thành bản sao mới, không ghi đè tệp ảnh gốc.'
+        },
+        {
+          ok: !hasGps,
+          title: hasGps ? 'Ảnh gốc đang lộ tọa độ GPS' : 'Ảnh không chứa tọa độ GPS',
+          detail: hasGps
+            ? 'Không nên gửi thẳng tệp gốc lên mạng xã hội; hãy xuất bản sao sạch trước khi chia sẻ.'
+            : 'Không phát hiện thẻ GPS trong metadata của ảnh này.'
+        },
+        {
+          ok: ocrChecked && !hasOcrText,
+          title: hasOcrText
+            ? 'Phát hiện có chữ trong ảnh (OCR)'
+            : ocrChecked
+              ? 'Đã quét OCR — không phát hiện chữ'
+              : 'Chưa quét OCR cho ảnh này',
+          detail: hasOcrText
+            ? 'Kiểm tra kỹ xem có CCCD, địa chỉ, biển số hay thông tin nhạy cảm không (dùng tab Che mờ nếu cần).'
+            : ocrChecked
+              ? 'OCR không nhận diện thấy chữ (vẫn nên liếc nhanh mặt người hoặc chi tiết nền).'
+              : 'Chưa chạy OCR — hãy tự kiểm tra bằng mắt xem ảnh có chữ/giấy tờ nhạy cảm không.'
+        },
+        {
+          status: stripStatus,
+          title: stripTitle,
+          detail: stripDetail
+        }
+      ];
+
+      renderChecklistItems(container, badge, items);
+    }
+
+    function renderVideoRiskChecklist() {
+      const container = document.getElementById('videoRiskChecklistItems');
+      const badge = document.getElementById('videoRiskBadge');
+      if (!container) return;
+
+      const mode = state.videoActiveTab || 'browser';
+      const isHttp = window.location.protocol === 'http:' || window.location.protocol === 'https:';
+      const ffmpegUnknown = isHttp && !state.capabilitiesKnown && state.serverHasFfmpeg === null;
+      const hasFfmpeg = state.serverHasFfmpeg === true;
+      const last = state.videoLastInspect;
+      const hasTelemetry = Boolean(last && last.telemetryTracks && last.telemetryTracks.length > 0);
+      const ffmpegStatus = ffmpegUnknown ? 'unknown' : (hasFfmpeg ? 'ok' : 'risk');
+      const modeStatus = mode === 'server'
+        ? (ffmpegUnknown ? 'unknown' : ((!hasTelemetry || hasFfmpeg) ? 'ok' : 'risk'))
+        : mode === 'censor'
+          ? (ffmpegUnknown ? 'unknown' : (hasFfmpeg ? 'ok' : 'risk'))
+          : 'risk';
+
+      const items = [
+        {
+          status: 'ok',
+          title: 'Giữ nguyên video gốc 100%',
+          detail: 'Mọi bản xóa metadata hoặc che mờ đều xuất thành tệp mới (chống symlink).'
+        },
+        {
+          status: 'ok',
+          title: 'Xử lý video ngoại tuyến hoàn toàn trên máy',
+          detail: 'Không tải video lên bất kỳ máy chủ bên ngoài nào.'
+        },
+        {
+          status: ffmpegStatus,
+          title: ffmpegStatus === 'ok'
+            ? 'Đã cài ffmpeg (fail-closed, cắt sạch track ẩn & đa định dạng)'
+            : ffmpegStatus === 'unknown'
+              ? 'Chưa kiểm tra trạng thái ffmpeg'
+              : 'Thiếu ffmpeg trên máy chủ cục bộ',
+          detail: ffmpegStatus === 'ok'
+            ? 'Cắt sạch track GPS/timecode ẩn (tmcd, gpmd, mebx) và xuất MP4 giữ nguyên âm thanh gốc.'
+            : ffmpegStatus === 'unknown'
+              ? 'Đang chờ phản hồi từ /api/capabilities.'
+              : `Chưa có ffmpeg (${getInstallHintForTool('ffmpeg')}) — video có track telemetry ẩn sẽ bị từ chối xuất (fail-closed).`
+        },
+        {
+          status: modeStatus,
+          title: mode === 'browser'
+            ? 'Tab Trình duyệt chỉ xóa hộp metadata chuẩn (fail-closed nếu có track telemetry)'
+            : mode === 'censor'
+              ? (ffmpegStatus === 'ok' ? 'Sẵn sàng xuất MP4 H.264 che mờ giữ âm thanh gốc' : ffmpegStatus === 'unknown' ? 'Đang kiểm tra ffmpeg cho chế độ che mờ MP4' : 'Xuất che mờ trên trình duyệt sẽ nén WebM/không giữ âm gốc tốt bằng ffmpeg')
+              : (hasTelemetry && !hasFfmpeg
+                ? `Video vừa kiểm tra có track phụ (${last.telemetryTracks.join(', ')}) — bị chặn cho tới khi cài ffmpeg`
+                : 'Tab Server Rust sẵn sàng remux bản sao sạch (fail-closed)'),
+          detail: mode === 'browser'
+            ? 'Với video >350MB, MKV/WebM/AVI hoặc có track GPS ẩn, hãy chuyển sang tab Server Rust + ffmpeg.'
+            : mode === 'censor'
+              ? (ffmpegStatus === 'ok' ? 'Có thể chọn xuất MP4 qua Server Rust + ffmpeg hoặc xuất nhanh trên trình duyệt.' : `Cài ${getInstallHintForTool('ffmpeg')} nếu muốn xuất MP4 chuẩn giữ nguyên âm thanh.`)
+              : (hasTelemetry && !hasFfmpeg
+                ? 'Cài ffmpeg để cắt bỏ triệt để track phụ chứa tọa độ/timecode.'
+                : 'Bản sao sạch lưu trong thư mục con exif_map_clean/ và chạy hậu kiểm bắt buộc trước khi trả kết quả.')
+        }
+      ];
+
+      renderChecklistItems(container, badge, items);
+    }
+
+    function renderAllRiskChecklists() {
+      renderSidebarRiskChecklist();
+      const detailModal = document.getElementById('detailModal');
+      if (detailModal && !detailModal.classList.contains('hidden') && state.activeId) {
+        const activePhoto = state.photos.find((item) => item.id === state.activeId);
+        if (activePhoto) renderDetailRiskChecklist(activePhoto);
+      }
+      const videoModal = document.getElementById('videoCleanModal');
+      if (videoModal && !videoModal.classList.contains('hidden')) {
+        renderVideoRiskChecklist();
+      }
+    }
+
+    async function refreshServerCapabilities(forceRefresh = false) {
+      if (window.location.protocol !== 'http:' && window.location.protocol !== 'https:') {
+        state.serverReachable = false;
+        state.capabilitiesKnown = false;
+        renderAllRiskChecklists();
+        return;
+      }
+      try {
+        const res = forceRefresh
+          ? await apiFetch('/api/capabilities/refresh', { method: 'POST' })
+          : await apiFetch('/api/capabilities');
+        if (!res.ok) {
+          state.capabilitiesKnown = false;
+          renderAllRiskChecklists();
+          return;
+        }
+        const cap = await res.json();
+        state.serverReachable = true;
+        state.capabilitiesKnown = true;
+        if (typeof cap.exiftoolAvailable === 'boolean') state.serverHasExiftool = cap.exiftoolAvailable;
+        if (typeof cap.ffmpegAvailable === 'boolean') state.serverHasFfmpeg = cap.ffmpegAvailable;
+        state.serverExiftoolWarning = cap.exiftoolWarning || null;
+        if (cap.os) state.serverOs = cap.os;
+        renderAllRiskChecklists();
+        if (forceRefresh) {
+          showToast('Đã kiểm tra lại exiftool, ffmpeg và trạng thái cache OCR.');
+        }
+      } catch (_e) {
+        state.serverReachable = false;
+        state.capabilitiesKnown = false;
+        renderAllRiskChecklists();
+      }
+    }
+
     window.addEventListener('DOMContentLoaded', () => {
       document.getElementById('btnServerScan').addEventListener('click', serverScanFolder);
       document.getElementById('btnServerOcr').addEventListener('click', serverStartOcr);
@@ -2798,7 +3309,36 @@
       document.getElementById('btnClearOcrCache').addEventListener('click', () => handleClearOcrCache(false));
       document.getElementById('btnDeleteDiskLeftover').addEventListener('click', handleDeleteLeftoverDiskFile);
       document.getElementById('btnDeleteLegacyOcrCache').addEventListener('click', () => handleClearOcrCache(true));
+      document.getElementById('batchStripReencode').addEventListener('change', () => renderAllRiskChecklists());
+      document.getElementById('detailStripReencode').addEventListener('change', () => {
+        const activePhoto = state.photos.find((item) => item.id === state.activeId);
+        if (activePhoto) {
+          updateDetailFormatStripNotice(activePhoto);
+          renderDetailRiskChecklist(activePhoto);
+        }
+      });
+      const toggleRiskBtn = document.getElementById('btnToggleRiskChecklist');
+      if (toggleRiskBtn) {
+        toggleRiskBtn.addEventListener('click', () => {
+          const body = document.getElementById('riskChecklistBody');
+          const chev = document.getElementById('riskChecklistChevron');
+          if (!body) return;
+          const willShow = body.classList.contains('hidden');
+          body.classList.toggle('hidden', !willShow);
+          toggleRiskBtn.setAttribute('aria-expanded', willShow ? 'true' : 'false');
+          if (chev) chev.classList.toggle('-rotate-90', !willShow);
+        });
+      }
+      const refreshCapBtn = document.getElementById('btnRefreshCapabilities');
+      if (refreshCapBtn) {
+        refreshCapBtn.addEventListener('click', () => {
+          refreshServerCapabilities(true);
+          refreshOcrCacheStatus();
+        });
+      }
       bindOcrCacheNoticeInteractions();
+      renderAllRiskChecklists();
+      refreshServerCapabilities(false);
       refreshOcrCacheStatus();
     });
 
@@ -4456,6 +4996,7 @@
       if (!modal) return;
       modal.classList.remove('hidden');
       switchVideoModalTab(defaultTab);
+      renderVideoRiskChecklist();
       if (window.lucide) lucide.createIcons();
     }
 
@@ -4476,6 +5017,8 @@
         dialog.classList.toggle('max-w-3xl', mode !== 'censor');
       }
 
+      state.videoActiveTab = mode;
+      renderVideoRiskChecklist();
       const btnB = document.getElementById('tabVideoBrowser');
       const btnS = document.getElementById('tabVideoServer');
       const btnC = document.getElementById('tabVideoCensor');
@@ -4648,6 +5191,9 @@
         if (afterCheck.hasGps || afterCheck.metadataBoxes.length > 0 || afterCheck.creationTime) {
           throw new Error('Kiểm tra hậu xử lý phát hiện vẫn còn dấu vết metadata trong bản sao.');
         }
+        if (afterCheck.telemetryTracks && afterCheck.telemetryTracks.length > 0) {
+          throw new Error(`Từ chối xuất (fail-closed): video còn track dữ liệu phụ/telemetry (${afterCheck.telemetryTracks.join(', ')}) có thể chứa GPS. Hãy chuyển sang tab Server Rust + ffmpeg để cắt bỏ hoàn toàn.`);
+        }
 
         triggerBlobDownload(cleanBlob, outName);
         item.status = 'done';
@@ -4688,6 +5234,16 @@
           box.innerHTML = `<div class="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700">${escapeHtml(data.error || 'Không thể kiểm tra video.')}</div>`;
           return;
         }
+        state.serverReachable = true;
+        if (typeof data.ffmpegAvailable === 'boolean') {
+          state.serverHasFfmpeg = data.ffmpegAvailable;
+        }
+        state.videoLastInspect = {
+          hasGps: Boolean(data.hasGps),
+          telemetryTracks: Array.isArray(data.telemetryTracks) ? data.telemetryTracks : [],
+          format: data.format || ''
+        };
+        renderAllRiskChecklists();
         const detailsRows = (data.details || [])
           .map(([k, v]) => `<div class="flex justify-between gap-2 py-0.5 border-b border-slate-100 last:border-0"><span class="font-mono text-slate-500">${escapeHtml(k)}</span><span class="text-slate-800 text-right break-all">${escapeHtml(v)}</span></div>`)
           .join('');
@@ -4755,7 +5311,11 @@
         };
 
         const itemsHtml = (data.items || []).map((it) => {
-          const afterClean = it.after && !it.after.hasGps && (!it.after.metadataBoxes || it.after.metadataBoxes.length === 0) && !it.after.creationTime;
+          const afterClean = it.after
+            && !it.after.hasGps
+            && (!it.after.metadataBoxes || it.after.metadataBoxes.length === 0)
+            && (!it.after.telemetryTracks || it.after.telemetryTracks.length === 0)
+            && !it.after.creationTime;
           return `
             <div class="border border-emerald-200 bg-emerald-50/40 rounded-xl p-3 space-y-2 text-xs">
               <div class="flex flex-wrap items-center justify-between gap-2">
@@ -4766,7 +5326,7 @@
                 </div>
               </div>
               <p class="text-[11px] font-mono text-slate-600 break-all">Đã lưu tại: ${escapeHtml(it.savedPath)}</p>
-              ${afterClean ? `<p class="text-[11px] text-emerald-700 font-semibold">Xác minh hậu xử lý: 0 GPS, 0 hộp metadata, thời gian đã đặt về 0.</p>` : ''}
+              ${afterClean ? `<p class="text-[11px] text-emerald-700 font-semibold">Xác minh hậu xử lý (fail-closed): 0 GPS, 0 hộp metadata, 0 track telemetry, thời gian đã đặt về 0. (Lưu ý: copy lossless không sửa chuỗi encoder nằm trong luồng video nén.)</p>` : ''}
               ${it.warning ? `<p class="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">${escapeHtml(it.warning)}</p>` : ''}
               <div class="flex flex-wrap items-center gap-2 pt-1">
                 <button type="button" data-server-action="download" data-url="${escapeHtml(it.downloadUrl)}" data-filename="${escapeHtml(it.filename)}" class="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition">

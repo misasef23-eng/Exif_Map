@@ -6,8 +6,10 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,8 +41,7 @@ pub fn write_metadata_copy(src_path: &Path, patch: &MetadataPatch) -> Result<Pat
     let dst_path =
         next_copy_path_in_dir(src_path, "exif_map_edited", "exif", patch.output_name.as_deref())?;
     if let Some(parent) = dst_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Không thể tạo thư mục lưu bản sao: {e}"))?;
+        ensure_safe_output_dir(parent)?;
     }
 
     fs::copy(src_path, &dst_path).map_err(|e| format!("Không thể sao chép tệp ảnh gốc: {e}"))?;
@@ -101,9 +102,138 @@ pub fn write_metadata_copy(src_path: &Path, patch: &MetadataPatch) -> Result<Pat
     Ok(dst_path)
 }
 
-static EXIFTOOL_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
-static FFMPEG_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
-static FFPROBE_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+const TOOL_CACHE_TTL: Duration = Duration::from_secs(30);
+const MIN_SAFE_EXIFTOOL_VERSION: (u32, u32) = (12, 24);
+
+#[derive(Clone)]
+struct CachedTool {
+    checked_at: Instant,
+    path: Option<PathBuf>,
+    warning: Option<String>,
+}
+
+static EXIFTOOL_CACHE: OnceLock<Mutex<Option<CachedTool>>> = OnceLock::new();
+static FFMPEG_CACHE: OnceLock<Mutex<Option<CachedTool>>> = OnceLock::new();
+static FFPROBE_CACHE: OnceLock<Mutex<Option<CachedTool>>> = OnceLock::new();
+
+/// Chạy tiến trình ngoài với giới hạn thời gian và đọc stdout/stderr song song tránh treo pipe.
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<Output, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Không thể khởi chạy {label}: {e}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!(
+                        "Quá thời gian chờ ({} giây) khi chạy {label}.",
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("Lỗi theo dõi tiến trình {label}: {e}"));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Tạo thư mục đầu ra (`exif_map_clean` / `exif_map_edited`) một cách an toàn:
+/// từ chối nếu thư mục đích là liên kết tượng trưng (symlink) để chống ghi đè ra ngoài ý muốn.
+pub fn ensure_safe_output_dir(dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Từ chối ghi vào '{}' vì phát hiện liên kết tượng trưng (symlink).",
+                    dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Đường dẫn đầu ra '{}' tồn tại nhưng không phải là thư mục.",
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)
+                .map_err(|err| format!("Không thể tạo thư mục đầu ra '{}': {err}", dir.display()))
+        }
+        Err(e) => Err(format!(
+            "Không thể kiểm tra thư mục đầu ra '{}': {e}",
+            dir.display()
+        )),
+    }
+}
+
+/// Phân tích chuỗi phiên bản từ `exiftool -ver` (VD: `"12.76"` -> `Some((12, 76))`).
+fn parse_exiftool_version(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split('.');
+    let major: u32 = parts.next()?.trim().parse().ok()?;
+    let minor_raw = parts.next().unwrap_or("0");
+    let minor_digits: String = minor_raw
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let minor: u32 = if minor_digits.is_empty() {
+        0
+    } else {
+        minor_digits.parse().ok()?
+    };
+    Some((major, minor))
+}
+
+fn is_exiftool_version_safe(raw: &str) -> bool {
+    parse_exiftool_version(raw)
+        .map(|ver| ver >= MIN_SAFE_EXIFTOOL_VERSION)
+        .unwrap_or(false)
+}
 
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
@@ -155,37 +285,119 @@ fn resolve_executable_in_path_from(program: &str, path_var: &std::ffi::OsStr) ->
     None
 }
 
-fn resolve_verified_binary(program: &str, version_arg: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    let bin = resolve_executable_in_path_from(program, &path_var)?;
-    let ok = Command::new(&bin)
-        .arg(version_arg)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if ok {
-        Some(bin)
-    } else {
-        None
+fn probe_exiftool() -> CachedTool {
+    let now = Instant::now();
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return CachedTool {
+            checked_at: now,
+            path: None,
+            warning: None,
+        };
+    };
+    let Some(bin) = resolve_executable_in_path_from("exiftool", &path_var) else {
+        return CachedTool {
+            checked_at: now,
+            path: None,
+            warning: None,
+        };
+    };
+    let mut cmd = Command::new(&bin);
+    cmd.arg("-ver");
+    match run_command_with_timeout(&mut cmd, Duration::from_secs(5), "exiftool -ver") {
+        Ok(out) if out.status.success() => {
+            let ver_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if is_exiftool_version_safe(&ver_str) {
+                CachedTool {
+                    checked_at: now,
+                    path: Some(bin),
+                    warning: None,
+                }
+            } else {
+                CachedTool {
+                    checked_at: now,
+                    path: None,
+                    warning: Some(format!(
+                        "Phát hiện exiftool bản cũ ({ver_str} < 12.24, có lỗ hổng CVE-2021-22204) nên hệ thống từ chối sử dụng. Hãy nâng cấp exiftool lên >= 12.24."
+                    )),
+                }
+            }
+        }
+        _ => CachedTool {
+            checked_at: now,
+            path: None,
+            warning: None,
+        },
     }
 }
 
-fn exiftool_binary() -> Option<&'static Path> {
-    EXIFTOOL_BIN
-        .get_or_init(|| resolve_verified_binary("exiftool", "-ver"))
-        .as_deref()
+fn probe_simple_binary(program: &str, version_arg: &str) -> CachedTool {
+    let now = Instant::now();
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return CachedTool {
+            checked_at: now,
+            path: None,
+            warning: None,
+        };
+    };
+    let Some(bin) = resolve_executable_in_path_from(program, &path_var) else {
+        return CachedTool {
+            checked_at: now,
+            path: None,
+            warning: None,
+        };
+    };
+    let mut cmd = Command::new(&bin);
+    cmd.arg(version_arg);
+    let ok = run_command_with_timeout(&mut cmd, Duration::from_secs(5), program)
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    CachedTool {
+        checked_at: now,
+        path: if ok { Some(bin) } else { None },
+        warning: None,
+    }
 }
 
-fn ffmpeg_binary() -> Option<&'static Path> {
-    FFMPEG_BIN
-        .get_or_init(|| resolve_verified_binary("ffmpeg", "-version"))
-        .as_deref()
+fn get_or_refresh_cached_tool(
+    slot: &OnceLock<Mutex<Option<CachedTool>>>,
+    probe: impl FnOnce() -> CachedTool,
+) -> CachedTool {
+    let mutex = slot.get_or_init(|| Mutex::new(None));
+    let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref cached) = *guard {
+        if cached.checked_at.elapsed() < TOOL_CACHE_TTL {
+            return cached.clone();
+        }
+    }
+    let fresh = probe();
+    *guard = Some(fresh.clone());
+    fresh
 }
 
-fn ffprobe_binary() -> Option<&'static Path> {
-    FFPROBE_BIN
-        .get_or_init(|| resolve_verified_binary("ffprobe", "-version"))
-        .as_deref()
+pub fn refresh_tool_capabilities() {
+    for slot in [&EXIFTOOL_CACHE, &FFMPEG_CACHE, &FFPROBE_CACHE] {
+        if let Some(mutex) = slot.get() {
+            if let Ok(mut guard) = mutex.lock() {
+                *guard = None;
+            }
+        }
+    }
+}
+
+pub fn exiftool_version_warning() -> Option<String> {
+    get_or_refresh_cached_tool(&EXIFTOOL_CACHE, probe_exiftool).warning
+}
+
+fn exiftool_binary() -> Option<PathBuf> {
+    get_or_refresh_cached_tool(&EXIFTOOL_CACHE, probe_exiftool).path
+}
+
+fn ffmpeg_binary() -> Option<PathBuf> {
+    get_or_refresh_cached_tool(&FFMPEG_CACHE, || probe_simple_binary("ffmpeg", "-version")).path
+}
+
+fn ffprobe_binary() -> Option<PathBuf> {
+    get_or_refresh_cached_tool(&FFPROBE_CACHE, || probe_simple_binary("ffprobe", "-version")).path
 }
 
 fn exiftool_install_hint() -> &'static str {
@@ -467,21 +679,24 @@ fn scan_file_for_forbidden_signatures(path: &Path, forbidden: &[&[u8]]) -> Resul
         if n == 0 {
             break;
         }
-        let valid = &buf[..carry + n];
-        for sig in forbidden {
-            if valid.windows(sig.len()).any(|win| win == *sig) {
-                return Err(format!(
-                    "Kiểm tra hậu xử lý thất bại: vẫn còn dấu vết metadata '{}' trong bản sao sạch.",
-                    String::from_utf8_lossy(sig)
-                ));
+        let valid_len = carry + n;
+        {
+            let valid = &buf[..valid_len];
+            for sig in forbidden {
+                if valid.windows(sig.len()).any(|win| win == *sig) {
+                    return Err(format!(
+                        "Kiểm tra hậu xử lý thất bại: vẫn còn dấu vết metadata '{}' trong bản sao sạch.",
+                        String::from_utf8_lossy(sig)
+                    ));
+                }
             }
         }
-        if valid.len() >= overlap && overlap > 0 {
-            let start = valid.len() - overlap;
-            buf.copy_within(start..valid.len(), 0);
+        if valid_len >= overlap && overlap > 0 {
+            let start = valid_len - overlap;
+            buf.copy_within(start..valid_len, 0);
             carry = overlap;
         } else {
-            carry = valid.len();
+            carry = valid_len;
         }
     }
     Ok(())
@@ -558,10 +773,9 @@ fn try_strip_with_exiftool(dst_path: &Path) -> bool {
     let Some(bin) = exiftool_binary() else {
         return false;
     };
-    Command::new(bin)
-        .args(["-all=", "-overwrite_original"])
-        .arg(dst_path)
-        .output()
+    let mut cmd = Command::new(&bin);
+    cmd.args(["-all=", "-overwrite_original"]).arg(dst_path);
+    run_command_with_timeout(&mut cmd, Duration::from_secs(60), "exiftool")
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
@@ -580,8 +794,7 @@ pub fn strip_metadata_copy(
 
     let dst_path = next_copy_path_in_dir(src_path, "exif_map_clean", "clean", custom_name)?;
     if let Some(parent) = dst_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Không thể tạo thư mục lưu bản sao sạch: {e}"))?;
+        ensure_safe_output_dir(parent)?;
     }
 
     let ext = src_path
@@ -1085,11 +1298,9 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
         let script = format!("set the clipboard to (POSIX file \"{escaped}\")");
-        let output = Command::new("osascript")
-            .arg("-e")
-            .arg(&script)
-            .output()
-            .map_err(|e| format!("Không thể chạy osascript: {e}"))?;
+        let mut cmd = Command::new("osascript");
+        cmd.arg("-e").arg(&script);
+        let output = run_command_with_timeout(&mut cmd, Duration::from_secs(15), "osascript")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!("Lỗi sao chép clipboard macOS: {}", stderr.trim()));
@@ -1103,10 +1314,9 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
         let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
         let escaped = clean.replace('\'', "''");
         let ps_cmd = format!("Set-Clipboard -LiteralPath '{escaped}'");
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", &ps_cmd])
-            .output()
-            .map_err(|e| format!("Không thể chạy PowerShell Set-Clipboard: {e}"))?;
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-STA", "-Command", &ps_cmd]);
+        let output = run_command_with_timeout(&mut cmd, Duration::from_secs(15), "PowerShell Set-Clipboard")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!("Lỗi sao chép clipboard Windows: {}", stderr.trim()));
@@ -1116,7 +1326,6 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        use std::process::Stdio;
         let uri = format!("file://{}\n", canonical.to_string_lossy());
         let candidates: &[(&str, &[&str])] = &[
             ("wl-copy", &["--type", "text/uri-list"]),
@@ -1623,18 +1832,17 @@ fn enrich_summary_with_ffprobe(path: &Path, summary: &mut VideoMetadataSummary) 
     let Some(ffprobe_bin) = ffprobe_binary() else {
         return;
     };
-    let Ok(output) = Command::new(ffprobe_bin)
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-        ])
-        .arg(path)
-        .output()
-    else {
+    let mut cmd = Command::new(&ffprobe_bin);
+    cmd.args([
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+    ])
+    .arg(path);
+    let Ok(output) = run_command_with_timeout(&mut cmd, Duration::from_secs(30), "ffprobe") else {
         return;
     };
     if !output.status.success() {
@@ -1743,6 +1951,38 @@ pub fn inspect_video_metadata(path: &Path) -> Result<VideoMetadataSummary, Strin
 /// - Tầng 1: `ffmpeg` remux không nén lại (`-map 0:v? -map 0:a? -map 0:s? -map_metadata -1 -map_chapters -1 -fflags +bitexact -c copy`), cắt bỏ cả track timecode/GPS ẩn (`tmcd`, `gpmd`).
 /// - Tầng 2 (khi chưa cài `ffmpeg`): Bộ xử lý ISO-BMFF thuần Rust cho MP4/MOV/M4V/3GP (vô hiệu hóa hộp `udta`/`meta`/`uuid`/`XMP_`/`©*` thành `free` toàn byte 0 và đặt thời gian về 0).
 /// File gốc luôn giữ nguyên 100%, không bao giờ bị ghi đè.
+/// Hậu kiểm bắt buộc (fail-closed) cho bản sao video sạch:
+/// kiểm tra lại GPS, hộp metadata, dấu thời gian tạo và track telemetry ẩn (`gpmd`, `mebx`, `tmcd`...).
+pub fn verify_video_clean(path: &Path) -> Result<(), String> {
+    let summary = inspect_video_metadata(path)?;
+    let mut issues = Vec::new();
+    if summary.has_gps {
+        issues.push("vẫn còn thẻ GPS".to_string());
+    }
+    if !summary.metadata_boxes.is_empty() {
+        issues.push(format!(
+            "vẫn còn hộp metadata ({})",
+            summary.metadata_boxes.join(", ")
+        ));
+    }
+    if summary.creation_time.is_some() {
+        issues.push("vẫn còn dấu thời gian quay (creation_time)".to_string());
+    }
+    if !summary.telemetry_tracks.is_empty() {
+        issues.push(format!(
+            "vẫn còn track dữ liệu phụ/telemetry ({})",
+            summary.telemetry_tracks.join(", ")
+        ));
+    }
+    if !issues.is_empty() {
+        return Err(format!(
+            "Hậu kiểm bản sao video thất bại (đã hủy tệp đầu ra để tránh rò rỉ): {}.",
+            issues.join("; ")
+        ));
+    }
+    Ok(())
+}
+
 pub fn strip_video_metadata_copy(
     src_path: &Path,
     custom_name: Option<&str>,
@@ -1764,13 +2004,12 @@ pub fn strip_video_metadata_copy(
 
     let dst_path = next_copy_path_in_dir(src_path, "exif_map_clean", "clean", custom_name)?;
     if let Some(parent) = dst_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Không thể tạo thư mục lưu bản sao video sạch: {e}"))?;
+        ensure_safe_output_dir(parent)?;
     }
 
     // Tầng 1: Ưu tiên ffmpeg lossless remux (sạch nhất, hỗ trợ cả MP4/MOV/MKV/WebM/AVI và cắt track dữ liệu ẩn)
     if let Some(ffmpeg_bin) = ffmpeg_binary() {
-        let mut cmd = Command::new(ffmpeg_bin);
+        let mut cmd = Command::new(&ffmpeg_bin);
         cmd.args(["-y", "-v", "error", "-i"])
             .arg(src_path)
             .args([
@@ -1798,13 +2037,20 @@ pub fn strip_video_metadata_copy(
         }
         cmd.arg(&dst_path);
 
-        if let Ok(output) = cmd.output() {
+        if let Ok(output) = run_command_with_timeout(&mut cmd, Duration::from_secs(300), "ffmpeg") {
             let ok_file = output.status.success()
                 && fs::metadata(&dst_path).map(|m| m.len() > 0).unwrap_or(false);
             if ok_file {
-                // Khóa kép cho MP4/MOV: quét thêm 1 lượt thuần Rust để chắc chắn 0 hộp metadata & 0 timestamp
+                // Khóa kép cho MP4/MOV: quét thêm 1 lượt thuần Rust (không bỏ qua lỗi) + hậu kiểm fail-closed
                 if is_iso_bmff_ext(&ext) {
-                    let _ = strip_mp4_file_lossless(&dst_path);
+                    if let Err(err) = strip_mp4_file_lossless(&dst_path) {
+                        let _ = fs::remove_file(&dst_path);
+                        return Err(format!("Hậu xử lý MP4/MOV sau ffmpeg thất bại: {err}"));
+                    }
+                }
+                if let Err(err) = verify_video_clean(&dst_path) {
+                    let _ = fs::remove_file(&dst_path);
+                    return Err(err);
                 }
                 return Ok(StripResult {
                     path: dst_path,
@@ -1816,7 +2062,7 @@ pub fn strip_video_metadata_copy(
         }
     }
 
-    // Tầng 2: Bộ xử lý ISO-BMFF thuần Rust cho MP4/MOV/M4V/3GP (không cần ffmpeg)
+    // Tầng 2: Bộ xử lý ISO-BMFF thuần Rust cho MP4/MOV/M4V/3GP (fail-closed: từ chối nếu còn track telemetry ẩn)
     if is_iso_bmff_ext(&ext) {
         fs::copy(src_path, &dst_path)
             .map_err(|e| format!("Không thể sao chép tệp video gốc: {e}"))?;
@@ -1827,18 +2073,21 @@ pub fn strip_video_metadata_copy(
                 return Err(err);
             }
         };
-        let warning = if !report.telemetry_tracks.is_empty() {
-            Some(format!(
-                "Đã xóa sạch GPS/metadata/thời gian trong container {ext} (lossless). Video có track dữ liệu phụ ({}); nên cài ffmpeg (`brew install ffmpeg`) để cắt bỏ hoàn toàn track này.",
+        if !report.telemetry_tracks.is_empty() {
+            let _ = fs::remove_file(&dst_path);
+            return Err(format!(
+                "Từ chối xuất bản sao (fail-closed): video chứa track dữ liệu phụ/telemetry ({}) có thể mang chuỗi tọa độ GPS hoặc timecode mà bộ xử lý thuần Rust không thể cắt bỏ. Hãy cài đặt ffmpeg (macOS: `brew install ffmpeg`, Windows: `winget install Gyan.FFmpeg`, Linux: `sudo apt install ffmpeg`) để cắt sạch toàn diện.",
                 report.telemetry_tracks.join(", ")
-            ))
-        } else {
-            None
-        };
+            ));
+        }
+        if let Err(err) = verify_video_clean(&dst_path) {
+            let _ = fs::remove_file(&dst_path);
+            return Err(err);
+        }
         return Ok(StripResult {
             path: dst_path,
             method: "lossless_mp4".to_string(),
-            warning,
+            warning: None,
         });
     }
 
@@ -1891,19 +2140,18 @@ pub fn probe_video_dimensions(path: &Path) -> Result<(u32, u32), String> {
     let ffprobe_bin = ffprobe_binary().ok_or_else(|| {
         "Không tìm thấy ffprobe trong PATH hệ thống. Hãy cài đặt ffmpeg để xử lý video.".to_string()
     })?;
-    let output = Command::new(ffprobe_bin)
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-select_streams",
-            "v:0",
-            "-show_streams",
-        ])
-        .arg(path)
-        .output()
-        .map_err(|e| format!("Không thể chạy ffprobe để đọc kích thước video: {e}"))?;
+    let mut cmd = Command::new(&ffprobe_bin);
+    cmd.args([
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_streams",
+        "-select_streams",
+        "v:0",
+    ])
+    .arg(path);
+    let output = run_command_with_timeout(&mut cmd, Duration::from_secs(30), "ffprobe")?;
 
     if !output.status.success() {
         return Err("ffprobe không đọc được luồng hình ảnh của video.".to_string());
@@ -2206,12 +2454,10 @@ pub fn censor_video_copy(
         .and_then(|s| s.to_str())
         .unwrap_or("video");
     let custom_stem = custom_name
-        .map(sanitize_custom_stem)
-        .filter(|s| !s.is_empty());
+        .and_then(|raw| sanitize_custom_stem(raw, "mp4"));
     let parent_dir = src_path.parent().unwrap_or_else(|| Path::new("."));
     let out_dir = parent_dir.join("exif_map_edited");
-    fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("Không thể tạo thư mục exif_map_edited: {e}"))?;
+    ensure_safe_output_dir(&out_dir)?;
 
     let desired_stem = custom_stem.unwrap_or_else(|| format!("{base_stem}_mosaic"));
     let mut dst_path = out_dir.join(format!("{desired_stem}.mp4"));
@@ -2224,7 +2470,7 @@ pub fn censor_video_copy(
     let ffmpeg_bin = ffmpeg_binary().ok_or_else(|| {
         "Không tìm thấy ffmpeg trong PATH hệ thống. Hãy cài đặt ffmpeg để xuất video che mờ.".to_string()
     })?;
-    let mut cmd = Command::new(ffmpeg_bin);
+    let mut cmd = Command::new(&ffmpeg_bin);
     cmd.args(["-y", "-v", "error", "-i"])
         .arg(src_path)
         .args(["-filter_complex", &filter_complex, "-map", "[vout]", "-map", "0:a?"]);
@@ -2262,9 +2508,7 @@ pub fn censor_video_copy(
     ])
     .arg(&dst_path);
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Không thể chạy ffmpeg để che mờ video: {e}"))?;
+    let output = run_command_with_timeout(&mut cmd, Duration::from_secs(900), "ffmpeg censor")?;
 
     if !output.status.success() || !fs::metadata(&dst_path).map(|m| m.len() > 0).unwrap_or(false) {
         let _ = fs::remove_file(&dst_path);
@@ -2276,7 +2520,14 @@ pub fn censor_video_copy(
     }
 
     if strip_metadata {
-        let _ = strip_mp4_file_lossless(&dst_path);
+        if let Err(err) = strip_mp4_file_lossless(&dst_path) {
+            let _ = fs::remove_file(&dst_path);
+            return Err(format!("Hậu xử lý metadata sau khi che mờ video thất bại: {err}"));
+        }
+        if let Err(err) = verify_video_clean(&dst_path) {
+            let _ = fs::remove_file(&dst_path);
+            return Err(err);
+        }
     }
 
     Ok(StripResult {
@@ -2708,7 +2959,7 @@ mod tests {
             out.extend_from_slice(&0x010Fu16.to_le_bytes());
             out.extend_from_slice(&2u16.to_le_bytes());
             out.extend_from_slice(&4u32.to_le_bytes());
-            out.extend_from_slice(b"ABC ");
+            out.extend_from_slice(b"ABC\0");
 
             // Tag 0x8825 GPSIFDPointer -> offset = 8 + 2 + 4*12 + 4 = 62
             let gps_offset: u32 = 8 + 2 + 4 * 12 + 4;
@@ -2727,7 +2978,7 @@ mod tests {
             out.extend_from_slice(&0x0001u16.to_le_bytes());
             out.extend_from_slice(&2u16.to_le_bytes());
             out.extend_from_slice(&2u32.to_le_bytes());
-            out.extend_from_slice(b"N   ");
+            out.extend_from_slice(b"N\0\0\0");
             out.extend_from_slice(&0u32.to_le_bytes());
         }
 
@@ -2809,7 +3060,7 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
 
         let avif_with_exif = dir.join("with_exif.avif");
-        fs::write(&avif_with_exif, make_minimal_avif(b"Exif", b"Exif ")).unwrap();
+        fs::write(&avif_with_exif, make_minimal_avif(b"Exif", b"Exif\0")).unwrap();
         let err = verify_no_exif(&avif_with_exif)
             .expect_err("AVIF không có brand mif1 nhưng còn item Exif phải bị chặn");
         assert!(err.contains("EXIF"), "Lỗi phải chỉ rõ item EXIF: {err}");
@@ -2817,7 +3068,7 @@ mod tests {
         let avif_with_xmp = dir.join("with_xmp.avif");
         fs::write(
             &avif_with_xmp,
-            make_minimal_avif(b"mime", b"xmp application/rdf+xml "),
+            make_minimal_avif(b"mime", b"xmp\0application/rdf+xml\0"),
         )
         .unwrap();
         let err_xmp = verify_no_exif(&avif_with_xmp)
@@ -2825,7 +3076,7 @@ mod tests {
         assert!(err_xmp.contains("XMP"), "Lỗi phải chỉ rõ item XMP: {err_xmp}");
 
         let clean_avif = dir.join("clean.avif");
-        fs::write(&clean_avif, make_minimal_avif(b"av01", b"Image ")).unwrap();
+        fs::write(&clean_avif, make_minimal_avif(b"av01", b"Image\0")).unwrap();
         assert!(
             verify_no_exif(&clean_avif).is_ok(),
             "AVIF sạch (chỉ có item av01, không có Exif/XMP/uuid) phải qua kiểm tra"
@@ -2881,6 +3132,50 @@ exit 0
             .expect("Phải tìm được binary trong thư mục tuyệt đối");
         assert!(resolved.is_absolute());
         assert_eq!(resolved, fake_bin);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_exiftool_version_min_12_24_rejects_cve_2021_22204() {
+        assert!(!is_exiftool_version_safe("12.23"));
+        assert!(!is_exiftool_version_safe("11.88"));
+        assert!(!is_exiftool_version_safe("invalid"));
+        assert!(is_exiftool_version_safe("12.24"));
+        assert!(is_exiftool_version_safe("12.76\n"));
+        assert!(is_exiftool_version_safe("13.00"));
+    }
+
+    #[test]
+    fn test_verify_video_clean_rejects_telemetry_track_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("exif_map_vid_verify_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let mp4_path = dir.join("has_tmcd.mp4");
+        // build_synthetic_mp4() chứa track tmcd -> sau strip_mp4_metadata_lossless vẫn còn tmcd -> verify_video_clean phải fail-closed
+        let (cleaned, _report) = strip_mp4_metadata_lossless(&build_synthetic_mp4()).unwrap();
+        fs::write(&mp4_path, &cleaned).unwrap();
+
+        let err = verify_video_clean(&mp4_path)
+            .expect_err("verify_video_clean phải từ chối khi còn track telemetry/tmcd");
+        assert!(err.contains("tmcd"), "Thông báo lỗi phải chỉ rõ track tmcd: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_safe_output_dir_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("exif_map_symlink_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let real_target = dir.join("outside_target");
+        fs::create_dir_all(&real_target).unwrap();
+        let link_path = dir.join("exif_map_clean");
+        symlink(&real_target, &link_path).unwrap();
+
+        let err = ensure_safe_output_dir(&link_path)
+            .expect_err("Phải từ chối ghi vào thư mục đầu ra nếu là symlink");
+        assert!(err.contains("symlink"));
 
         let _ = fs::remove_dir_all(&dir);
     }
