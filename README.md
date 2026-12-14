@@ -22,6 +22,10 @@
 * **Xóa sạch Metadata Video (Lossless — v0.6.0):** Hỗ trợ MP4, MOV, M4V, MKV, WebM, AVI, 3GP — giữ nguyên 100% video gốc và lưu bản sao sạch vào `exif_map_clean/`:
   1. **Trực tiếp trên trình duyệt (MP4/MOV/M4V/3GP):** Kéo thả để soi nhanh GPS/ngày quay/hộp metadata (`udta`, `meta`, `uuid`, `XMP_`, `©xyz`) bằng `file.slice()` và xóa sạch lossless tại chỗ (chuyển hộp metadata thành hộp `free` toàn byte `0`, đặt `creation_time`/`modification_time` về `0`, giữ nguyên offset `stco`/`co64` không nén lại khung hình).
   2. **Qua Server Rust cục bộ (không giới hạn dung lượng GB):** Ưu tiên `ffmpeg` remux lossless (`-map 0:v? -map 0:a? -map 0:s? -map_metadata -1 -map_chapters -1 -fflags +bitexact -c copy`) cắt sạch cả track ẩn (`tmcd`, `gpmd`) trên mọi định dạng; tự động fallback sang bộ xử lý ISO-BMFF thuần Rust cho MP4/MOV/M4V/3GP nếu chưa cài `ffmpeg`.
+* **Che mờ Video theo từng khung hình hoặc từng X giây (v0.7.0):** Kéo trực tiếp khung che lên video với 3 kiểu che an toàn (**Mosaic chống đọc ngược**, **Che đặc 100%**, **Mờ mịn**):
+  1. **Điều khiển bước nhảy tiện lợi:** Chuyển đổi nhanh giữa chế độ **Từng khung hình** (`24/30/60 fps`, phím `←`/`→`) và **Từng X giây** (chọn nhanh `0.5s`, `1s`, `2s`, `5s` hoặc nhập số giây `X` tùy ý).
+  2. **Bám vật thể di chuyển (Keyframe):** Di chuyển/đổi cỡ khung tại mốc thời gian mới sẽ tự chốt Keyframe và nội suy mượt giữa các mốc; nút **Nhân đôi → Bước sau** (phím `D`) giúp che liên tiếp cực nhanh.
+  3. **Xuất 2 chế độ (giữ nguyên video gốc):** Xuất trực tiếp ngoại tuyến ngay trên trình duyệt (không cần `ffmpeg`), hoặc xuất MP4 H.264 giữ nguyên âm thanh gốc (`-c:a copy`) vào `exif_map_edited/` qua Server Rust + `ffmpeg`, kèm tùy chọn xóa luôn metadata GPS/thiết bị.
 * **Đặt tên tệp tùy chỉnh, Copy ảnh kèm EXIF & Che mờ Pixel (Mosaic):** Đặt tên tệp tùy ý trước khi tải/lưu bản sao, sao chép tệp ảnh giữ nguyên 100% EXIF vào clipboard hệ điều hành (macOS/Windows/Linux) và vẽ hiệu ứng che mờ ô vuông (cọ tự do hoặc khung chữ nhật, chỉnh kích thước ô pixel, hoàn tác, tùy chọn giữ/xóa EXIF).
 * **Xuất chuẩn GeoJSON (RFC 7946):** Xem trước mã JSON, sao chép nhanh hoặc tải tệp `exif_map.geojson` theo đúng thứ tự tọa độ `[kinh_độ, vĩ_độ]` (kèm `độ_cao` và `ocr_text` nếu có).
 
@@ -107,6 +111,7 @@ cargo test
 | `POST` | `/api/clipboard/copy-file?filename=...` | Nhận bytes ảnh nguyên bản từ trình duyệt và sao chép tệp vào clipboard hệ điều hành giữ nguyên 100% metadata. |
 | `GET` | `/api/geojson` | Xuất toàn bộ ảnh có GPS trong phiên dưới dạng GeoJSON `FeatureCollection`. |
 | `POST` | `/api/video/inspect` | Nhận JSON `{ "path": "/duong/dan/clip.mov" }`, soi nhanh GPS, ngày quay, hộp metadata và track ẩn của video (chỉ đọc). |
+| `POST` | `/api/video/censor` | Nhận JSON `{ "path", "regions", "stripMetadata", "customName" }`, dựng bộ lọc FFmpeg che mờ (Mosaic/Che đặc/Mờ mịn + nội suy Keyframe) xuất bản sao MP4 vào `exif_map_edited/` (giữ nguyên video gốc). |
 | `POST` | `/api/video/strip` | Nhận JSON `{ "path": "/duong/dan", "customName": "..." }`, xóa sạch metadata cho 1 video hoặc cả thư mục video (ưu tiên `ffmpeg` lossless, fallback thuần Rust MP4/MOV) và lưu bản sao vào `exif_map_clean/`. |
 | `GET` | `/api/video/{id}/download?filename=...` | Tải bản sao video sạch về máy. |
 | `POST` | `/api/video/{id}/copy-clipboard` | Sao chép trực tiếp tệp video sạch vào clipboard hệ điều hành để dán nhanh bằng `Cmd+V` / `Ctrl+V`. |

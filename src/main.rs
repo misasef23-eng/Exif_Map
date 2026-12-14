@@ -13,8 +13,9 @@ use axum::{
 use exif::{Exif, In, Rational, Reader, Tag, Value};
 use ocr::{normalize_vi, OcrCache};
 use writer::{
-    copy_file_to_clipboard, inspect_video_metadata, is_supported_video, strip_metadata_copy,
-    strip_video_metadata_copy, write_metadata_copy, MetadataPatch, VideoMetadataSummary,
+    censor_video_copy, copy_file_to_clipboard, inspect_video_metadata, is_supported_video,
+    strip_metadata_copy, strip_video_metadata_copy, write_metadata_copy, MetadataPatch,
+    VideoCensorRegion, VideoMetadataSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -329,6 +330,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/geojson", get(api_geojson))
         .route("/api/video/inspect", post(api_inspect_video))
         .route("/api/video/strip", post(api_strip_video))
+        .route("/api/video/censor", post(api_censor_video))
         .route("/api/video/{id}/download", get(api_download_video))
         .route(
             "/api/video/{id}/copy-clipboard",
@@ -762,6 +764,124 @@ async fn api_strip_video(
         warnings,
         items,
         errors,
+    })
+    .into_response()
+}
+
+
+fn default_strip_meta_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoCensorApiRequest {
+    path: String,
+    regions: Vec<VideoCensorRegion>,
+    #[serde(default = "default_strip_meta_true")]
+    strip_metadata: bool,
+    #[serde(default)]
+    custom_name: Option<String>,
+}
+
+async fn api_censor_video(
+    State(state): State<AppState>,
+    Json(payload): Json<VideoCensorApiRequest>,
+) -> impl IntoResponse {
+    let raw = payload.path.trim();
+    if raw.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Đường dẫn tệp video không được để trống." })),
+        )
+            .into_response();
+    }
+    if payload.regions.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Chưa vẽ vùng che mờ nào trên video." })),
+        )
+            .into_response();
+    }
+
+    let canonical = match fs::canonicalize(raw) {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Không tìm thấy tệp video theo đường dẫn đã nhập." })),
+            )
+                .into_response();
+        }
+    };
+
+    if !canonical.is_file() || !is_supported_video(&canonical) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Đường dẫn không phải tệp video hợp lệ (MP4, MOV, M4V, MKV, WebM, AVI, 3GP)." })),
+        )
+            .into_response();
+    }
+
+    let regions = payload.regions;
+    let strip_meta = payload.strip_metadata;
+    let custom_name = payload.custom_name;
+    let src_str = canonical.to_string_lossy().into_owned();
+
+    let work = tokio::task::spawn_blocking(move || {
+        censor_video_copy(&canonical, &regions, strip_meta, custom_name.as_deref())
+    })
+    .await;
+
+    let result = match work {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Lỗi nội bộ khi xuất video che mờ: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let id = next_unique_id("vidcensor");
+    let filename = result
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let size_bytes = fs::metadata(&result.path).map(|m| m.len()).unwrap_or(0);
+    let after = inspect_video_metadata(&result.path).ok();
+    let saved_path = result.path.to_string_lossy().into_owned();
+    let download_url = format!("/api/video/{id}/download");
+    let copy_url = format!("/api/video/{id}/copy-clipboard");
+
+    if let Ok(mut guard) = state.videos.write() {
+        guard.push(IndexedVideo {
+            id: id.clone(),
+            filename: filename.clone(),
+            disk_path: result.path,
+        });
+    }
+
+    Json(VideoStripItem {
+        id,
+        source_path: src_str,
+        filename,
+        saved_path,
+        download_url,
+        copy_url,
+        size_bytes,
+        method: result.method,
+        warning: result.warning,
+        after,
     })
     .into_response()
 }
@@ -1915,6 +2035,47 @@ mod tests {
         assert_eq!(orig_after, mp4);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+        server_handle.abort();
+    }
+
+
+    #[tokio::test]
+    async fn test_video_censor_api_security_checks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Không thể bind cổng ngẫu nhiên");
+        let port = listener.local_addr().unwrap().port();
+        let token = generate_random_token();
+        let app = build_router(AppState::new(port, token.clone()));
+
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let body = r#"{"path":"/khong/ton/tai.mp4","regions":[{"style":"pixel","blockSize":22,"startTime":0,"endTime":1,"keyframes":[{"t":0,"x":0.1,"y":0.1,"w":0.2,"h":0.2}]}]}"#;
+
+        // Thiếu token -> 401
+        let r_unauth = send_raw_http(
+            port,
+            format!(
+                "POST /api/video/censor HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(r_unauth.starts_with("HTTP/1.1 401"));
+
+        // Đủ token nhưng đường dẫn không tồn tại -> 400
+        let r_bad_path = send_raw_http(
+            port,
+            format!(
+                "POST /api/video/censor HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nX-Exif-Map-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(r_bad_path.starts_with("HTTP/1.1 400"));
+
         server_handle.abort();
     }
 

@@ -1433,6 +1433,442 @@ pub fn strip_video_metadata_copy(
     ))
 }
 
+// =========================================================================
+// Che mờ Video (Pixel Mosaic / Che đặc 100% / Gaussian Blur) theo từng khung hình
+// hoặc từng X giây với hỗ trợ nội suy Keyframe qua FFmpeg (giữ nguyên video gốc).
+// =========================================================================
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoCensorKeyframe {
+    pub t: f64,
+    /// Tọa độ chuẩn hóa [0.0..1.0] theo khung hiển thị video
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoCensorRegion {
+    /// "pixel" | "solid" | "blur"
+    pub style: String,
+    #[serde(default = "default_censor_block_size")]
+    pub block_size: u32,
+    pub start_time: f64,
+    pub end_time: f64,
+    #[serde(default = "default_true")]
+    pub interpolate: bool,
+    pub keyframes: Vec<VideoCensorKeyframe>,
+}
+
+fn default_censor_block_size() -> u32 {
+    22
+}
+
+/// Đọc kích thước hiển thị thực (đã tính xoay 90°/270° của video dọc iPhone/Android) bằng `ffprobe`.
+pub fn probe_video_dimensions(path: &Path) -> Result<(u32, u32), String> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-select_streams",
+            "v:0",
+            "-show_streams",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("Không thể chạy ffprobe để đọc kích thước video: {e}"))?;
+
+    if !output.status.success() {
+        return Err("ffprobe không đọc được luồng hình ảnh của video.".to_string());
+    }
+
+    let val: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Lỗi phân tích kết quả ffprobe: {e}"))?;
+    let stream = val
+        .get("streams")
+        .and_then(|s| s.as_array())
+        .and_then(|a| a.first())
+        .ok_or_else(|| "Video không có luồng hình ảnh hợp lệ.".to_string())?;
+
+    let mut width = stream
+        .get("width")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let mut height = stream
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    if width < 4 || height < 4 {
+        return Err("Kích thước khung hình video không hợp lệ.".to_string());
+    }
+
+    // Kiểm tra góc xoay hiển thị (video dọc quay bằng điện thoại thường xoay ±90°)
+    let mut rotation: i64 = stream
+        .get("tags")
+        .and_then(|t| t.get("rotate"))
+        .and_then(|r| r.as_str())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    if rotation == 0 {
+        if let Some(side_list) = stream.get("side_data_list").and_then(|s| s.as_array()) {
+            for sd in side_list {
+                if let Some(rot) = sd.get("rotation").and_then(|r| r.as_i64()) {
+                    rotation = rot;
+                    break;
+                }
+            }
+        }
+    }
+    let abs_rot = rotation.abs() % 360;
+    if abs_rot == 90 || abs_rot == 270 {
+        std::mem::swap(&mut width, &mut height);
+    }
+
+    Ok((width, height))
+}
+
+fn clamp_even(v: u32, min_v: u32, max_v: u32) -> u32 {
+    let clamped = v.clamp(min_v, max_v);
+    if clamped % 2 == 1 && clamped > min_v {
+        clamped - 1
+    } else {
+        clamped
+    }
+}
+
+fn norm_box_to_pixels(
+    kf: &VideoCensorKeyframe,
+    vid_w: u32,
+    vid_h: u32,
+) -> (u32, u32, u32, u32) {
+    let nx = kf.x.clamp(0.0, 1.0);
+    let ny = kf.y.clamp(0.0, 1.0);
+    let nw = kf.w.clamp(0.0, 1.0 - nx);
+    let nh = kf.h.clamp(0.0, 1.0 - ny);
+
+    let max_w = vid_w.max(4);
+    let max_h = vid_h.max(4);
+    let w = clamp_even((nw * vid_w as f64).round() as u32, 4, max_w);
+    let h = clamp_even((nh * vid_h as f64).round() as u32, 4, max_h);
+    let x = ((nx * vid_w as f64).round() as u32).min(vid_w.saturating_sub(w));
+    let y = ((ny * vid_h as f64).round() as u32).min(vid_h.saturating_sub(h));
+    (x, y, w, h)
+}
+
+/// Tạo chuỗi `filter_complex` cho FFmpeg hỗ trợ 3 kiểu che mờ (`pixel` mosaic chống đọc ngược,
+/// `solid` che đặc 100%, `blur` Gaussian) kèm nội suy tuyến tính mượt giữa các Keyframe.
+pub fn build_ffmpeg_censor_filtergraph(
+    vid_w: u32,
+    vid_h: u32,
+    regions: &[VideoCensorRegion],
+) -> Result<String, String> {
+    if vid_w < 4 || vid_h < 4 {
+        return Err("Kích thước video không hợp lệ.".to_string());
+    }
+    if regions.is_empty() {
+        return Err("Chưa có vùng che mờ nào để xuất video.".to_string());
+    }
+
+    let mut steps: Vec<String> = Vec::new();
+    let mut cur_label = "[0:v]".to_string();
+    let mut seg_idx: usize = 0;
+
+    for reg in regions {
+        if !reg.start_time.is_finite() || !reg.end_time.is_finite() || reg.end_time <= reg.start_time {
+            continue;
+        }
+        let mut kfs: Vec<VideoCensorKeyframe> = reg
+            .keyframes
+            .iter()
+            .filter(|k| {
+                k.t.is_finite()
+                    && k.x.is_finite()
+                    && k.y.is_finite()
+                    && k.w.is_finite()
+                    && k.h.is_finite()
+                    && k.w > 0.002
+                    && k.h > 0.002
+            })
+            .cloned()
+            .collect();
+        if kfs.is_empty() {
+            continue;
+        }
+        kfs.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+
+        let style = reg.style.trim().to_ascii_lowercase();
+        let blk = reg.block_size.clamp(12, 80);
+
+        // Chuyển danh sách keyframe thành các đoạn (t0, t1, x_expr, y_expr, w_px, h_px)
+        struct SegSpec {
+            t0: f64,
+            t1: f64,
+            x_expr: String,
+            y_expr: String,
+            w: u32,
+            h: u32,
+        }
+        let mut segs: Vec<SegSpec> = Vec::new();
+
+        if kfs.len() == 1 {
+            let (x, y, w, h) = norm_box_to_pixels(&kfs[0], vid_w, vid_h);
+            segs.push(SegSpec {
+                t0: reg.start_time.max(0.0),
+                t1: reg.end_time,
+                x_expr: format!("{x}"),
+                y_expr: format!("{y}"),
+                w,
+                h,
+            });
+        } else {
+            // Đoạn trước keyframe đầu tiên (nếu start_time < kfs[0].t)
+            if reg.start_time + 0.001 < kfs[0].t {
+                let (x, y, w, h) = norm_box_to_pixels(&kfs[0], vid_w, vid_h);
+                segs.push(SegSpec {
+                    t0: reg.start_time.max(0.0),
+                    t1: kfs[0].t.min(reg.end_time),
+                    x_expr: format!("{x}"),
+                    y_expr: format!("{y}"),
+                    w,
+                    h,
+                });
+            }
+
+            // Các đoạn giữa từng cặp keyframe liên tiếp
+            for pair in kfs.windows(2) {
+                let a = &pair[0];
+                let b = &pair[1];
+                let t0 = a.t.max(reg.start_time).max(0.0);
+                let t1 = b.t.min(reg.end_time);
+                if t1 <= t0 + 0.0005 {
+                    continue;
+                }
+                let (x0, y0, w0, h0) = norm_box_to_pixels(a, vid_w, vid_h);
+                let (x1, y1, w1, h1) = norm_box_to_pixels(b, vid_w, vid_h);
+                let w = clamp_even(w0.max(w1), 4, vid_w);
+                let h = clamp_even(h0.max(h1), 4, vid_h);
+                let max_x = vid_w.saturating_sub(w);
+                let max_y = vid_h.saturating_sub(h);
+                let cx0 = x0.min(max_x);
+                let cy0 = y0.min(max_y);
+                let cx1 = x1.min(max_x);
+                let cy1 = y1.min(max_y);
+
+                let (x_expr, y_expr) = if reg.interpolate && (cx0 != cx1 || cy0 != cy1) {
+                    let dt = (b.t - a.t).max(0.001);
+                    let dx = cx1 as i64 - cx0 as i64;
+                    let dy = cy1 as i64 - cy0 as i64;
+                    (
+                        format!(
+                            "'clip({cx0}+({dx})*(t-{:.4})/{:.4}\\,0\\,{max_x})'",
+                            a.t, dt
+                        ),
+                        format!(
+                            "'clip({cy0}+({dy})*(t-{:.4})/{:.4}\\,0\\,{max_y})'",
+                            a.t, dt
+                        ),
+                    )
+                } else {
+                    (format!("{cx0}"), format!("{cy0}"))
+                };
+
+                segs.push(SegSpec {
+                    t0,
+                    t1,
+                    x_expr,
+                    y_expr,
+                    w,
+                    h,
+                });
+            }
+
+            // Đoạn sau keyframe cuối cùng (nếu end_time > last.t)
+            if let Some(last) = kfs.last() {
+                if reg.end_time > last.t + 0.001 {
+                    let (x, y, w, h) = norm_box_to_pixels(last, vid_w, vid_h);
+                    segs.push(SegSpec {
+                        t0: last.t.max(reg.start_time).max(0.0),
+                        t1: reg.end_time,
+                        x_expr: format!("{x}"),
+                        y_expr: format!("{y}"),
+                        w,
+                        h,
+                    });
+                }
+            }
+        }
+
+        for seg in segs {
+            if seg.t1 <= seg.t0 + 0.0005 {
+                continue;
+            }
+            let next_label = format!("[vc{seg_idx}]");
+            let enable_expr = format!("between(t\\,{:.4}\\,{:.4})", seg.t0, seg.t1);
+
+            if style == "solid" {
+                let s_lbl = format!("[vcs{seg_idx}]");
+                steps.push(format!(
+                    "color=c=0x0f172a:s={}x{}{s_lbl};{cur_label}{s_lbl}overlay=x={}:y={}:enable='{enable_expr}':shortest=1{next_label}",
+                    seg.w, seg.h, seg.x_expr, seg.y_expr
+                ));
+            } else if style == "blur" {
+                let b_lbl = format!("[vcb{seg_idx}]");
+                let m_lbl = format!("[vcm{seg_idx}]");
+                let p_lbl = format!("[vcp{seg_idx}]");
+                let sigma = ((blk as f64) * 0.65).clamp(6.0, 40.0);
+                steps.push(format!(
+                    "{cur_label}split=2{b_lbl}{m_lbl};{m_lbl}crop=w={}:h={}:x={}:y={},gblur=sigma={sigma:.1}{p_lbl};{b_lbl}{p_lbl}overlay=x={}:y={}:enable='{enable_expr}'{next_label}",
+                    seg.w, seg.h, seg.x_expr, seg.y_expr, seg.x_expr, seg.y_expr
+                ));
+            } else {
+                // Mặc định "pixel": thu nhỏ bằng flags=area (trộn màu chống phục hồi chữ) rồi phóng bằng flags=neighbor
+                let b_lbl = format!("[vcb{seg_idx}]");
+                let m_lbl = format!("[vcm{seg_idx}]");
+                let p_lbl = format!("[vcp{seg_idx}]");
+                steps.push(format!(
+                    "{cur_label}split=2{b_lbl}{m_lbl};{m_lbl}crop=w={}:h={}:x={}:y={},scale=max(2\\,iw/{blk}):max(2\\,ih/{blk}):flags=area,scale={}:{}:flags=neighbor{p_lbl};{b_lbl}{p_lbl}overlay=x={}:y={}:enable='{enable_expr}'{next_label}",
+                    seg.w, seg.h, seg.x_expr, seg.y_expr, seg.w, seg.h, seg.x_expr, seg.y_expr
+                ));
+            }
+
+            cur_label = next_label;
+            seg_idx += 1;
+        }
+    }
+
+    if seg_idx == 0 {
+        return Err("Không có vùng che mờ hợp lệ nào (kiểm tra lại khoảng thời gian và kích thước vùng).".to_string());
+    }
+
+    // Đổi nhãn cuối thành [vout] chuẩn
+    let last_tag = format!("[vc{}]", seg_idx - 1);
+    let mut graph = steps.join(";");
+    if let Some(pos) = graph.rfind(&last_tag) {
+        graph.replace_range(pos..pos + last_tag.len(), "[vout]");
+    }
+    Ok(graph)
+}
+
+/// Xuất bản sao video đã che mờ (H.264 MP4, giữ nguyên âm thanh gốc `-c:a copy`) vào thư mục `exif_map_edited/`.
+/// File video gốc luôn giữ nguyên 100%, không bao giờ bị ghi đè.
+pub fn censor_video_copy(
+    src_path: &Path,
+    regions: &[VideoCensorRegion],
+    strip_metadata: bool,
+    custom_name: Option<&str>,
+) -> Result<StripResult, String> {
+    if !src_path.exists() || !src_path.is_file() {
+        return Err("Không tìm thấy tệp video gốc.".to_string());
+    }
+    if !is_supported_video(src_path) {
+        return Err("Định dạng video chưa được hỗ trợ.".to_string());
+    }
+    if !is_ffmpeg_available() {
+        return Err(
+            "Chức năng xuất MP4 gốc trên Server cần cài ffmpeg (trên macOS chạy: brew install ffmpeg). Bạn vẫn có thể dùng nút 'Xuất trực tiếp trên trình duyệt' không cần ffmpeg."
+                .to_string(),
+        );
+    }
+
+    let (vid_w, vid_h) = probe_video_dimensions(src_path)?;
+    let filter_complex = build_ffmpeg_censor_filtergraph(vid_w, vid_h, regions)?;
+
+    // Luôn xuất đuôi .mp4 chuẩn để tương thích mọi thiết bị (iOS/macOS/Windows/Zalo/Messenger)
+    let base_stem = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video");
+    let custom_stem = custom_name
+        .map(sanitize_custom_stem)
+        .filter(|s| !s.is_empty());
+    let parent_dir = src_path.parent().unwrap_or_else(|| Path::new("."));
+    let out_dir = parent_dir.join("exif_map_edited");
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("Không thể tạo thư mục exif_map_edited: {e}"))?;
+
+    let desired_stem = custom_stem.unwrap_or_else(|| format!("{base_stem}_mosaic"));
+    let mut dst_path = out_dir.join(format!("{desired_stem}.mp4"));
+    let mut n: u32 = 2;
+    while dst_path.exists() {
+        dst_path = out_dir.join(format!("{desired_stem}_{n}.mp4"));
+        n += 1;
+    }
+
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-v", "error", "-i"])
+        .arg(src_path)
+        .args(["-filter_complex", &filter_complex, "-map", "[vout]", "-map", "0:a?"]);
+
+    if strip_metadata {
+        cmd.args([
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-fflags",
+            "+bitexact",
+            "-flags:v",
+            "+bitexact",
+            "-flags:a",
+            "+bitexact",
+        ]);
+    } else {
+        cmd.args(["-map_metadata", "0"]);
+    }
+
+    cmd.args([
+        "-c:v",
+        "libx264",
+        "-crf",
+        "18",
+        "-preset",
+        "fast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "copy",
+        "-movflags",
+        "+faststart",
+    ])
+    .arg(&dst_path);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Không thể chạy ffmpeg để che mờ video: {e}"))?;
+
+    if !output.status.success() || !fs::metadata(&dst_path).map(|m| m.len() > 0).unwrap_or(false) {
+        let _ = fs::remove_file(&dst_path);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "FFmpeg gặp lỗi khi xuất video che mờ: {}",
+            stderr.trim()
+        ));
+    }
+
+    if strip_metadata {
+        let _ = strip_mp4_file_lossless(&dst_path);
+    }
+
+    Ok(StripResult {
+        path: dst_path,
+        method: if strip_metadata {
+            "ffmpeg_censor_clean".to_string()
+        } else {
+            "ffmpeg_censor".to_string()
+        },
+        warning: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1753,6 +2189,66 @@ mod tests {
         // Hộp hợp lệ về kích thước nhưng không có ftyp/moov
         let junk = make_mp4_box(b"free", b"hello");
         assert!(strip_mp4_metadata_lossless(&junk).is_err());
+    }
+
+
+    #[test]
+    fn test_build_ffmpeg_censor_filtergraph_static_and_keyframes() {
+        let regions = vec![
+            VideoCensorRegion {
+                style: "pixel".to_string(),
+                block_size: 24,
+                start_time: 0.5,
+                end_time: 2.0,
+                interpolate: true,
+                keyframes: vec![
+                    VideoCensorKeyframe { t: 0.5, x: 0.1, y: 0.2, w: 0.25, h: 0.15 },
+                    VideoCensorKeyframe { t: 2.0, x: 0.5, y: 0.4, w: 0.25, h: 0.15 },
+                ],
+            },
+            VideoCensorRegion {
+                style: "solid".to_string(),
+                block_size: 20,
+                start_time: 1.0,
+                end_time: 3.0,
+                interpolate: false,
+                keyframes: vec![
+                    VideoCensorKeyframe { t: 1.0, x: 0.0, y: 0.0, w: 0.2, h: 0.1 },
+                ],
+            },
+            VideoCensorRegion {
+                style: "blur".to_string(),
+                block_size: 30,
+                start_time: 0.0,
+                end_time: 1.5,
+                interpolate: true,
+                keyframes: vec![
+                    VideoCensorKeyframe { t: 0.0, x: 0.6, y: 0.6, w: 0.2, h: 0.2 },
+                ],
+            },
+        ];
+
+        let graph = build_ffmpeg_censor_filtergraph(1280, 720, &regions).unwrap();
+        assert!(graph.contains("flags=area"));
+        assert!(graph.contains("flags=neighbor"));
+        assert!(graph.contains("clip("));
+        assert!(graph.contains("color=c=0x0f172a"));
+        assert!(graph.contains("gblur=sigma="));
+        assert!(graph.ends_with("[vout]"));
+    }
+
+    #[test]
+    fn test_build_ffmpeg_censor_filtergraph_empty_returns_err() {
+        assert!(build_ffmpeg_censor_filtergraph(1280, 720, &[]).is_err());
+        let bad = vec![VideoCensorRegion {
+            style: "pixel".to_string(),
+            block_size: 20,
+            start_time: 2.0,
+            end_time: 1.0,
+            interpolate: true,
+            keyframes: vec![VideoCensorKeyframe { t: 1.0, x: 0.1, y: 0.1, w: 0.2, h: 0.2 }],
+        }];
+        assert!(build_ffmpeg_censor_filtergraph(1280, 720, &bad).is_err());
     }
 
 }

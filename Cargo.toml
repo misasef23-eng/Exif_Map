@@ -1,8 +1,8 @@
 [package]
 name = "Exif_Map"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
-description = "Rust local server + Web UI quản lý ảnh EXIF, OCR gốc hệ điều hành có cache, sửa/xóa sạch EXIF Whitelist (JPEG/PNG/WebP/exiftool/re-encode), xóa metadata video lossless (ffmpeg + thuần Rust MP4/MOV), bảo mật API cục bộ và xuất GeoJSON"
+description = "Rust local server + Web UI quản lý ảnh EXIF, OCR gốc hệ điều hành có cache, sửa/xóa sạch EXIF Whitelist, xóa metadata video lossless và che mờ video theo khung hình / X giây, bảo mật API cục bộ và xuất GeoJSON"
 
 [dependencies]
 axum = "0.8"
