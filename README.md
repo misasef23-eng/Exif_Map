@@ -6,8 +6,6 @@
 
 ![Chi tiết EXIF metadata và vị trí trên bản đồ vệ tinh](assets/demo_exif_detail.jpg)
 
-Vì lí do nhạy cảm nên mình đã không commit file index.html từ nhiều bản cập nhật gần đây, về cơ bản phần mềm vẫn có thể sử dụng bình thường nhờ file index cũ, mn có thể lấy file cũ để dùng nhé ạ 
-
 ## Tính năng chính
 
 * **Bản đồ tràn viền kiểu Apple Photos:** Hiển thị ảnh dưới dạng ghim vuông bo góc viền trắng có mũi nhọn; các ảnh gần nhau tự động gom cụm kèm bộ đếm số lượng ảnh và tách cụm mượt mà khi phóng to.
@@ -21,6 +19,9 @@ Vì lí do nhạy cảm nên mình đã không commit file index.html từ nhi�
   1. **Tự động ưu tiên `exiftool -all=`** (nếu máy có cài [`exiftool`](https://exiftool.org/)) để xóa triệt để EXIF/XMP/IPTC/MakerNote trên mọi định dạng.
   2. **Bộ cắt lossless thuần Rust/JS** cho **JPEG** (`APP1`/`APP12`/`APP13`/`COM`), **PNG** (`eXIf`/`tEXt`/`iTXt`/`zTXt`/`tIME`) và **WebP** (chunk RIFF `EXIF`/`XMP ` + xóa cờ `VP8X`) — không nén lại pixel.
   3. **Chế độ Xóa tuyệt đối (Re-encode)** tích hợp sẵn ngay trên giao diện: vẽ lại pixel thuần (chấp nhận nén nhẹ) để đảm bảo sạch 100% không còn bất kỳ byte metadata ẩn nào cho ảnh nhạy cảm.
+* **Xóa sạch Metadata Video (Lossless — v0.6.0):** Hỗ trợ MP4, MOV, M4V, MKV, WebM, AVI, 3GP — giữ nguyên 100% video gốc và lưu bản sao sạch vào `exif_map_clean/`:
+  1. **Trực tiếp trên trình duyệt (MP4/MOV/M4V/3GP):** Kéo thả để soi nhanh GPS/ngày quay/hộp metadata (`udta`, `meta`, `uuid`, `XMP_`, `©xyz`) bằng `file.slice()` và xóa sạch lossless tại chỗ (chuyển hộp metadata thành hộp `free` toàn byte `0`, đặt `creation_time`/`modification_time` về `0`, giữ nguyên offset `stco`/`co64` không nén lại khung hình).
+  2. **Qua Server Rust cục bộ (không giới hạn dung lượng GB):** Ưu tiên `ffmpeg` remux lossless (`-map 0:v? -map 0:a? -map 0:s? -map_metadata -1 -map_chapters -1 -fflags +bitexact -c copy`) cắt sạch cả track ẩn (`tmcd`, `gpmd`) trên mọi định dạng; tự động fallback sang bộ xử lý ISO-BMFF thuần Rust cho MP4/MOV/M4V/3GP nếu chưa cài `ffmpeg`.
 * **Đặt tên tệp tùy chỉnh, Copy ảnh kèm EXIF & Che mờ Pixel (Mosaic):** Đặt tên tệp tùy ý trước khi tải/lưu bản sao, sao chép tệp ảnh giữ nguyên 100% EXIF vào clipboard hệ điều hành (macOS/Windows/Linux) và vẽ hiệu ứng che mờ ô vuông (cọ tự do hoặc khung chữ nhật, chỉnh kích thước ô pixel, hoàn tác, tùy chọn giữ/xóa EXIF).
 * **Xuất chuẩn GeoJSON (RFC 7946):** Xem trước mã JSON, sao chép nhanh hoặc tải tệp `exif_map.geojson` theo đúng thứ tự tọa độ `[kinh_độ, vĩ_độ]` (kèm `độ_cao` và `ocr_text` nếu có).
 
@@ -31,6 +32,7 @@ Vì lí do nhạy cảm nên mình đã không commit file index.html từ nhi�
   * **macOS:** Có sẵn Apple Vision + `swift` (cài Xcode Command Line Tools nếu chưa có: `xcode-select --install`).
   * **Windows:** Windows 10/11 có sẵn `Windows.Media.Ocr` qua PowerShell.
   * **Linux:** Cài `tesseract-ocr` và gói ngôn ngữ tiếng Việt (`sudo apt install tesseract-ocr tesseract-ocr-vie`).
+* **Video lossless đa định dạng (tùy chọn, khuyên dùng):** Cài `ffmpeg` (`brew install ffmpeg` trên macOS) để hỗ trợ thêm MKV/WebM/AVI và cắt bỏ hoàn toàn track dữ liệu phụ (`tmcd`, `gpmd`). Nếu chưa cài, ứng dụng vẫn xóa sạch lossless MP4/MOV/M4V/3GP bằng bộ xử lý thuần Rust/JS tích hợp sẵn.
 * **Trình duyệt hiện đại:** Chrome, Edge, Safari hoặc Firefox.
 
 ## Cấu trúc dự án
@@ -104,6 +106,10 @@ cargo test
 | `POST` | `/api/photo/{id}/copy-clipboard` | Sao chép trực tiếp tệp ảnh (giữ nguyên 100% EXIF/GPS) vào clipboard hệ điều hành để dán nhanh bằng `Cmd+V` / `Ctrl+V`. |
 | `POST` | `/api/clipboard/copy-file?filename=...` | Nhận bytes ảnh nguyên bản từ trình duyệt và sao chép tệp vào clipboard hệ điều hành giữ nguyên 100% metadata. |
 | `GET` | `/api/geojson` | Xuất toàn bộ ảnh có GPS trong phiên dưới dạng GeoJSON `FeatureCollection`. |
+| `POST` | `/api/video/inspect` | Nhận JSON `{ "path": "/duong/dan/clip.mov" }`, soi nhanh GPS, ngày quay, hộp metadata và track ẩn của video (chỉ đọc). |
+| `POST` | `/api/video/strip` | Nhận JSON `{ "path": "/duong/dan", "customName": "..." }`, xóa sạch metadata cho 1 video hoặc cả thư mục video (ưu tiên `ffmpeg` lossless, fallback thuần Rust MP4/MOV) và lưu bản sao vào `exif_map_clean/`. |
+| `GET` | `/api/video/{id}/download?filename=...` | Tải bản sao video sạch về máy. |
+| `POST` | `/api/video/{id}/copy-clipboard` | Sao chép trực tiếp tệp video sạch vào clipboard hệ điều hành để dán nhanh bằng `Cmd+V` / `Ctrl+V`. |
 
 ## Ví dụ đầu ra GeoJSON
 
@@ -133,6 +139,8 @@ cargo test
 
 ## Lưu ý
 
+* **Bảo mật cục bộ & Không phụ thuộc CDN:** Toàn bộ thư viện giao diện (Tailwind, Leaflet, Lucide) được đóng gói sẵn trong `web/vendor/` và nhúng trực tiếp vào binary Rust (không tải script hay font từ bên thứ ba). Máy chủ áp dụng `Content-Security-Policy` kèm `nonce` ngẫu nhiên, kiểm tra `Host`/`Origin`/`Sec-Fetch-Site` và xác thực `X-Exif-Map-Token` 256-bit cho mọi API ghi/quét.
+* **Mặc định Xóa tuyệt đối (Re-encode):** Tùy chọn **Xóa tuyệt đối (Re-encode)** được bật sẵn để vẽ lại pixel thuần (sạch 100% EXIF/XMP/IPTC/MakerNote cho ảnh nhạy cảm); bạn có thể bỏ tích nếu muốn xuất bản sao lossless không nén lại.
 * **An toàn dữ liệu:** Ứng dụng không bao giờ sửa hay xóa ảnh gốc; chỉ tạo một tệp cache nhỏ `.exif_map_ocr_cache.json` trong thư mục chạy chương trình để tăng tốc các lần tìm kiếm sau.
 * **Ảnh bị mất EXIF:** Các ảnh gửi qua Zalo, Messenger, Facebook thường bị xóa EXIF nên sẽ hiển thị ở mục **Không GPS**, nhưng vẫn được quét OCR và tìm kiếm chữ bình thường.
 * **Thứ tự tọa độ:** Chuẩn GeoJSON (RFC 7946) luôn đặt `[longitude, latitude]` (kinh độ trước, vĩ độ sau).

@@ -12,7 +12,10 @@ use axum::{
 };
 use exif::{Exif, In, Rational, Reader, Tag, Value};
 use ocr::{normalize_vi, OcrCache};
-use writer::{copy_file_to_clipboard, strip_metadata_copy, write_metadata_copy, MetadataPatch};
+use writer::{
+    copy_file_to_clipboard, inspect_video_metadata, is_supported_video, strip_metadata_copy,
+    strip_video_metadata_copy, write_metadata_copy, MetadataPatch, VideoMetadataSummary,
+};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fmt::Write as FmtWrite;
@@ -46,8 +49,16 @@ struct SecurityConfig {
 }
 
 #[derive(Clone)]
+struct IndexedVideo {
+    id: String,
+    filename: String,
+    disk_path: PathBuf,
+}
+
+#[derive(Clone)]
 struct AppState {
     photos: Arc<RwLock<Vec<IndexedPhoto>>>,
+    videos: Arc<RwLock<Vec<IndexedVideo>>>,
     ocr_progress: Arc<RwLock<OcrProgress>>,
     security: SecurityConfig,
 }
@@ -57,6 +68,7 @@ impl AppState {
         let csp_nonce = generate_random_token();
         Self {
             photos: Arc::new(RwLock::new(Vec::new())),
+            videos: Arc::new(RwLock::new(Vec::new())),
             ocr_progress: Arc::new(RwLock::new(OcrProgress::default())),
             security: SecurityConfig {
                 port,
@@ -315,6 +327,13 @@ fn build_router(state: AppState) -> Router {
         .route("/api/ocr/status", get(api_ocr_status))
         .route("/api/search", get(api_search_photos))
         .route("/api/geojson", get(api_geojson))
+        .route("/api/video/inspect", post(api_inspect_video))
+        .route("/api/video/strip", post(api_strip_video))
+        .route("/api/video/{id}/download", get(api_download_video))
+        .route(
+            "/api/video/{id}/copy-clipboard",
+            post(api_copy_video_to_clipboard),
+        )
         .route_layer(middleware::from_fn_with_state(sec, api_security_middleware));
 
     Router::new()
@@ -371,7 +390,7 @@ async fn serve_index(State(state): State<AppState>) -> impl IntoResponse {
         .replace(TOKEN_PLACEHOLDER, &state.security.token)
         .replace(CSP_NONCE_PLACEHOLDER, nonce);
     let csp = format!(
-        "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://server.arcgisonline.com; connect-src 'self' blob: data:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+        "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://server.arcgisonline.com; media-src 'self' blob: data:; connect-src 'self' blob: data:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     );
     (
         [
@@ -497,6 +516,325 @@ async fn api_scan_folder(
     }
 
     Json(records).into_response()
+}
+
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoInspectRequest {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoStripRequest {
+    path: String,
+    #[serde(default)]
+    custom_name: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoStripItem {
+    id: String,
+    source_path: String,
+    filename: String,
+    saved_path: String,
+    download_url: String,
+    copy_url: String,
+    size_bytes: u64,
+    method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after: Option<VideoMetadataSummary>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoStripError {
+    source_path: String,
+    error: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoStripResponse {
+    count: usize,
+    failed: usize,
+    warnings: usize,
+    items: Vec<VideoStripItem>,
+    errors: Vec<VideoStripError>,
+}
+
+fn collect_video_paths(root: &Path) -> Vec<PathBuf> {
+    if root.is_file() {
+        return if is_supported_video(root) {
+            vec![root.to_path_buf()]
+        } else {
+            Vec::new()
+        };
+    }
+
+    let mut out: Vec<PathBuf> = WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                return name != "exif_map_clean" && name != "exif_map_edited";
+            }
+            true
+        })
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file() && is_supported_video(e.path()))
+        .map(|e| e.into_path())
+        .collect();
+    out.sort();
+    out
+}
+
+async fn api_inspect_video(Json(payload): Json<VideoInspectRequest>) -> impl IntoResponse {
+    let raw = payload.path.trim();
+    if raw.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Đường dẫn tệp video không được để trống." })),
+        )
+            .into_response();
+    }
+
+    let canonical = match fs::canonicalize(raw) {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Không tìm thấy tệp video theo đường dẫn đã nhập." })),
+            )
+                .into_response();
+        }
+    };
+
+    if !canonical.is_file() || !is_supported_video(&canonical) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Đường dẫn không phải tệp video được hỗ trợ (MP4, MOV, M4V, MKV, WebM, AVI, 3GP)." })),
+        )
+            .into_response();
+    }
+
+    let res = tokio::task::spawn_blocking(move || inspect_video_metadata(&canonical)).await;
+    match res {
+        Ok(Ok(summary)) => Json(summary).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Lỗi nội bộ khi kiểm tra video: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_strip_video(
+    State(state): State<AppState>,
+    Json(payload): Json<VideoStripRequest>,
+) -> impl IntoResponse {
+    let raw = payload.path.trim();
+    if raw.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Đường dẫn video hoặc thư mục không được để trống." })),
+        )
+            .into_response();
+    }
+
+    let canonical = match fs::canonicalize(raw) {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Không tìm thấy tệp video hoặc thư mục theo đường dẫn đã nhập." })),
+            )
+                .into_response();
+        }
+    };
+
+    let is_single_file = canonical.is_file();
+    if !canonical.is_dir() && !(is_single_file && is_supported_video(&canonical)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Đường dẫn phải là thư mục hoặc tệp video hợp lệ (MP4, MOV, M4V, MKV, WebM, AVI, 3GP)." })),
+        )
+            .into_response();
+    }
+
+    let targets = collect_video_paths(&canonical);
+    if targets.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Không tìm thấy tệp video nào được hỗ trợ trong đường dẫn này." })),
+        )
+            .into_response();
+    }
+
+    let custom_name = if is_single_file {
+        payload.custom_name.clone()
+    } else {
+        None
+    };
+
+    let work = tokio::task::spawn_blocking(move || {
+        let mut items = Vec::new();
+        let mut errors = Vec::new();
+        let mut indexed = Vec::new();
+
+        for src_path in targets {
+            let src_str = src_path.to_string_lossy().into_owned();
+            match strip_video_metadata_copy(&src_path, custom_name.as_deref()) {
+                Ok(result) => {
+                    let id = next_unique_id("vidclean");
+                    let filename = result
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let size_bytes = fs::metadata(&result.path).map(|m| m.len()).unwrap_or(0);
+                    let after = inspect_video_metadata(&result.path).ok();
+                    let saved_path = result.path.to_string_lossy().into_owned();
+                    let download_url = format!("/api/video/{id}/download");
+                    let copy_url = format!("/api/video/{id}/copy-clipboard");
+
+                    indexed.push(IndexedVideo {
+                        id: id.clone(),
+                        filename: filename.clone(),
+                        disk_path: result.path,
+                    });
+                    items.push(VideoStripItem {
+                        id,
+                        source_path: src_str,
+                        filename,
+                        saved_path,
+                        download_url,
+                        copy_url,
+                        size_bytes,
+                        method: result.method,
+                        warning: result.warning,
+                        after,
+                    });
+                }
+                Err(err) => {
+                    errors.push(VideoStripError {
+                        source_path: src_str,
+                        error: err,
+                    });
+                }
+            }
+        }
+        (items, errors, indexed)
+    })
+    .await;
+
+    let (items, errors, indexed) = match work {
+        Ok(res) => res,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Lỗi nội bộ khi xóa metadata video: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if !indexed.is_empty() {
+        if let Ok(mut guard) = state.videos.write() {
+            guard.extend(indexed);
+        }
+    }
+
+    let warnings = items.iter().filter(|it| it.warning.is_some()).count();
+    Json(VideoStripResponse {
+        count: items.len(),
+        failed: errors.len(),
+        warnings,
+        items,
+        errors,
+    })
+    .into_response()
+}
+
+async fn api_download_video(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(params): Query<FilenameQueryParams>,
+) -> impl IntoResponse {
+    let found = state.videos.read().ok().and_then(|g| {
+        g.iter()
+            .find(|v| v.id == id)
+            .map(|v| (v.disk_path.clone(), v.filename.clone()))
+    });
+
+    let Some((path, filename)) = found else {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    };
+
+    let Ok(bytes) = fs::read(&path) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Không thể đọc tệp video").into_response();
+    };
+
+    let mime = guess_mime(&path);
+    let final_name = params
+        .filename
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace(['/', '\\', '"'], "_"))
+        .unwrap_or(filename);
+    let disp = format!("attachment; filename=\"{}\"", final_name);
+    (
+        [
+            (header::CONTENT_TYPE, mime.to_string()),
+            (header::CONTENT_DISPOSITION, disp),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn api_copy_video_to_clipboard(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    let found = state.videos.read().ok().and_then(|g| {
+        g.iter()
+            .find(|v| v.id == id)
+            .map(|v| (v.disk_path.clone(), v.filename.clone()))
+    });
+
+    let Some((path, filename)) = found else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Không tìm thấy video đã xử lý trong phiên hiện tại." })),
+        )
+            .into_response();
+    };
+
+    match copy_file_to_clipboard(&path) {
+        Ok(()) => Json(serde_json::json!({
+            "ok": true,
+            "filename": filename,
+            "path": path.to_string_lossy()
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_start_ocr(State(state): State<AppState>) -> impl IntoResponse {
@@ -1232,6 +1570,12 @@ fn guess_mime(path: &Path) -> &'static str {
         Some("tif" | "tiff") => "image/tiff",
         Some("avif") => "image/avif",
         Some("heic" | "heif") => "image/heic",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("mkv") => "video/x-matroska",
+        Some("webm") => "video/webm",
+        Some("avi") => "video/x-msvideo",
+        Some("3gp") => "video/3gpp",
         _ => "image/jpeg",
     }
 }
@@ -1503,4 +1847,75 @@ mod tests {
 
         server_handle.abort();
     }
+
+    #[tokio::test]
+    async fn test_video_api_security_and_non_destructive_strip() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Không thể bind cổng ngẫu nhiên");
+        let port = listener.local_addr().unwrap().port();
+        let token = generate_random_token();
+        let app = build_router(AppState::new(port, token.clone()));
+
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Tạo tệp MP4 giả trong thư mục tạm để test end-to-end
+        let tmp_dir = std::env::temp_dir().join(format!("exif_map_vid_test_{}", next_unique_id("t")));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let src_mp4 = tmp_dir.join("sample_clip.mp4");
+
+        let mut mp4 = Vec::new();
+        let push_box = |dst: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]| {
+            let sz = (8 + payload.len()) as u32;
+            dst.extend_from_slice(&sz.to_be_bytes());
+            dst.extend_from_slice(tag);
+            dst.extend_from_slice(payload);
+        };
+        push_box(&mut mp4, b"ftyp", b"isom\x00\x00\x02\x00isommp41");
+        let mut udta = Vec::new();
+        push_box(&mut udta, &[0xA9, b'x', b'y', b'z'], b"\x00\x12\x15\xC7+21.0285+105.8542/");
+        let mut moov = Vec::new();
+        let mut mvhd = vec![0u8; 100];
+        mvhd[4..8].copy_from_slice(&3_875_500_800u32.to_be_bytes());
+        push_box(&mut moov, b"mvhd", &mvhd);
+        push_box(&mut moov, b"udta", &udta);
+        push_box(&mut mp4, b"moov", &moov);
+        push_box(&mut mp4, b"mdat", b"RAW_VIDEO_FRAMES_123456");
+        fs::write(&src_mp4, &mp4).unwrap();
+
+        let body = serde_json::json!({ "path": src_mp4.to_string_lossy() }).to_string();
+
+        // Thiếu token -> 401
+        let r_unauth = send_raw_http(
+            port,
+            format!(
+                "POST /api/video/strip HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(r_unauth.starts_with("HTTP/1.1 401"));
+
+        // Đủ token + Host + Origin -> 200 và tạo bản sao sạch trong exif_map_clean/
+        let r_ok = send_raw_http(
+            port,
+            format!(
+                "POST /api/video/strip HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nX-Exif-Map-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(r_ok.starts_with("HTTP/1.1 200"), "Nhận phản hồi bất ngờ: {r_ok}");
+        assert!(r_ok.contains("exif_map_clean"));
+
+        // File gốc phải còn nguyên GPS (không bao giờ bị ghi đè)
+        let orig_after = fs::read(&src_mp4).unwrap();
+        assert_eq!(orig_after, mp4);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        server_handle.abort();
+    }
+
 }

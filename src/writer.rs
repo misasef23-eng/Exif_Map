@@ -2,9 +2,9 @@ use exif::Reader as ExifReader;
 use little_exif::exif_tag::ExifTag;
 use little_exif::metadata::Metadata;
 use little_exif::rational::uR64;
-use serde::Deserialize;
-use std::fs::{self, File};
-use std::io::BufReader;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -696,7 +696,6 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        use std::io::Write;
         use std::process::Stdio;
         let uri = format!("file://{}\n", canonical.to_string_lossy());
         let candidates: &[(&str, &[&str])] = &[
@@ -723,6 +722,715 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
         }
         Err("Cần cài đặt `wl-copy` (Wayland) hoặc `xclip` (X11) để sao chép tệp ảnh vào clipboard trên Linux.".to_string())
     }
+}
+
+// =========================================================================
+// Xóa & kiểm tra metadata Video (MP4, MOV, M4V, MKV, WebM, AVI, 3GP)
+// Ưu tiên ffmpeg lossless remux (-map_metadata -1 -c copy); fallback bộ xử lý
+// ISO-BMFF thuần Rust cho MP4/MOV/M4V/3GP (zero-fill in-place giữ nguyên stco/co64).
+// File video gốc luôn được giữ nguyên 100%, bản sao lưu tại `exif_map_clean/`.
+// =========================================================================
+
+pub const SUPPORTED_VIDEO_EXTS: &[&str] = &["mp4", "mov", "m4v", "mkv", "webm", "avi", "3gp"];
+
+pub fn is_supported_video(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            let lower = e.to_ascii_lowercase();
+            SUPPORTED_VIDEO_EXTS.contains(&lower.as_str())
+        })
+        .unwrap_or(false)
+}
+
+fn is_iso_bmff_ext(ext: &str) -> bool {
+    matches!(ext, "mp4" | "mov" | "m4v" | "3gp")
+}
+
+pub fn is_ffmpeg_available() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+pub fn is_exiftool_available() -> bool {
+    Command::new("exiftool")
+        .arg("-ver")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoMetadataSummary {
+    pub filename: String,
+    pub path: String,
+    pub format: String,
+    pub size_bytes: u64,
+    pub has_gps: bool,
+    pub gps_raw: Option<String>,
+    pub creation_time: Option<String>,
+    pub metadata_boxes: Vec<String>,
+    pub telemetry_tracks: Vec<String>,
+    pub details: Vec<(String, String)>,
+    pub ffmpeg_available: bool,
+    pub exiftool_available: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct Mp4StripReport {
+    pub boxes_cleared: usize,
+    pub timestamps_zeroed: usize,
+    pub telemetry_tracks: Vec<String>,
+}
+
+/// Đổi dấu thời gian MP4/QuickTime (số giây kể từ 1904-01-01 00:00:00 UTC) sang chuỗi dễ đọc.
+pub fn format_mac_epoch(secs: u64) -> Option<String> {
+    if secs == 0 {
+        return None;
+    }
+    const MAC_TO_UNIX_EPOCH: i64 = 2_082_844_800;
+    let unix_secs = (secs as i64).checked_sub(MAC_TO_UNIX_EPOCH)?;
+    let days = unix_secs.div_euclid(86_400);
+    let rem = unix_secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    // Thuật toán civil_from_days (Howard Hinnant) không cần crate bên ngoài
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    if !(1970..=2200).contains(&year) {
+        return None;
+    }
+    Some(format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02} UTC"))
+}
+
+/// Tìm chuỗi tọa độ GPS chuẩn ISO 6709 trong dữ liệu hộp MP4/QuickTime (VD: `+21.0285+105.8542/`).
+fn extract_iso6709_gps(bytes: &[u8]) -> Option<String> {
+    for i in 0..bytes.len() {
+        if bytes[i] != b'+' && bytes[i] != b'-' {
+            continue;
+        }
+        let mut j = i + 1;
+        let mut lat_digits = 0usize;
+        let mut lat_dot = false;
+        while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+            if bytes[j] == b'.' {
+                if lat_dot {
+                    break;
+                }
+                lat_dot = true;
+            } else {
+                lat_digits += 1;
+            }
+            j += 1;
+        }
+        if !lat_dot || lat_digits < 3 || j >= bytes.len() || (bytes[j] != b'+' && bytes[j] != b'-') {
+            continue;
+        }
+        j += 1;
+        let mut lon_digits = 0usize;
+        let mut lon_dot = false;
+        while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+            if bytes[j] == b'.' {
+                if lon_dot {
+                    break;
+                }
+                lon_dot = true;
+            } else {
+                lon_digits += 1;
+            }
+            j += 1;
+        }
+        if !lon_dot || lon_digits < 3 {
+            continue;
+        }
+        // Cho phép kèm độ cao tùy chọn (+015.0) và dấu '/' kết thúc
+        if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+            let mut k = j + 1;
+            while k < bytes.len() && (bytes[k].is_ascii_digit() || bytes[k] == b'.') {
+                k += 1;
+            }
+            j = k;
+        }
+        if j < bytes.len() && bytes[j] == b'/' {
+            j += 1;
+        }
+        if let Ok(s) = std::str::from_utf8(&bytes[i..j]) {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn format_box_name(box_type: &[u8; 4]) -> String {
+    if box_type[0] == 0xA9 {
+        let rest: String = box_type[1..]
+            .iter()
+            .map(|&b| if b.is_ascii_graphic() { b as char } else { '?' })
+            .collect();
+        return format!("©{rest}");
+    }
+    box_type
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '?'
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn is_mp4_container_box(box_type: &[u8; 4]) -> bool {
+    matches!(
+        box_type,
+        b"moov" | b"trak" | b"mdia" | b"minf" | b"edts" | b"dinf" | b"moof" | b"traf"
+    )
+}
+
+fn is_mp4_metadata_box(box_type: &[u8; 4]) -> bool {
+    box_type[0] == 0xA9
+        || matches!(
+            box_type,
+            b"udta"
+                | b"meta"
+                | b"uuid"
+                | b"XMP_"
+                | b"cprt"
+                | b"auth"
+                | b"titl"
+                | b"dscp"
+                | b"perf"
+                | b"gnre"
+                | b"yrrc"
+                | b"loci"
+        )
+}
+
+fn read_mp4_box_header<S: Read + Seek>(
+    stream: &mut S,
+    offset: u64,
+    end: u64,
+) -> Result<(u64, [u8; 4], u64), String> {
+    if offset + 8 > end {
+        return Err("Cấu trúc hộp MP4/MOV bị cắt cụt (thiếu header 8 byte).".to_string());
+    }
+    stream
+        .seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("Lỗi seek trong tệp MP4/MOV: {e}"))?;
+    let mut hdr = [0u8; 8];
+    stream
+        .read_exact(&mut hdr)
+        .map_err(|e| format!("Không thể đọc header hộp MP4/MOV: {e}"))?;
+    let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
+
+    if size32 == 1 {
+        if offset + 16 > end {
+            return Err("Hộp MP4/MOV dạng 64-bit bị cắt cụt.".to_string());
+        }
+        let mut ext_hdr = [0u8; 8];
+        stream
+            .read_exact(&mut ext_hdr)
+            .map_err(|e| format!("Không thể đọc kích thước 64-bit của hộp MP4/MOV: {e}"))?;
+        let size64 = u64::from_be_bytes(ext_hdr);
+        if size64 < 16 || size64 > end - offset {
+            return Err("Kích thước 64-bit của hộp MP4/MOV không hợp lệ.".to_string());
+        }
+        Ok((size64, box_type, 16))
+    } else if size32 == 0 {
+        Ok((end - offset, box_type, 8))
+    } else {
+        let size = size32 as u64;
+        if size < 8 || size > end - offset {
+            return Err(format!(
+                "Kích thước hộp '{}' không hợp lệ ({size} byte).",
+                format_box_name(&box_type)
+            ));
+        }
+        Ok((size, box_type, 8))
+    }
+}
+
+fn write_zero_bytes<S: Write>(stream: &mut S, mut remaining: u64) -> Result<(), String> {
+    const ZEROS: [u8; 8192] = [0u8; 8192];
+    while remaining > 0 {
+        let chunk = (remaining as usize).min(ZEROS.len());
+        stream
+            .write_all(&ZEROS[..chunk])
+            .map_err(|e| format!("Không thể ghi đè byte 0 lên vùng metadata: {e}"))?;
+        remaining -= chunk as u64;
+    }
+    Ok(())
+}
+
+fn push_unique(list: &mut Vec<String>, val: String) {
+    if !list.iter().any(|x| x == &val) {
+        list.push(val);
+    }
+}
+
+/// Duyệt cây hộp ISO-BMFF và vô hiệu hóa tại chỗ các hộp metadata (`udta`, `meta`, `uuid`,
+/// `XMP_`, `cprt`, `loci`, `©*`) bằng hộp `free` chứa toàn byte 0 cùng độ dài,
+/// đồng thời đặt `creation_time`/`modification_time` về 0 trong `mvhd`/`tkhd`/`mdhd`.
+/// Giữ nguyên 100% vị trí byte của `mdat`, `stco`, `co64` nên không cần nén lại video.
+fn strip_mp4_range<S: Read + Write + Seek>(
+    stream: &mut S,
+    start: u64,
+    end: u64,
+    depth: usize,
+    report: &mut Mp4StripReport,
+    saw_valid_root: &mut bool,
+) -> Result<(), String> {
+    if depth > 12 {
+        return Err("Cấu trúc hộp MP4/MOV lồng nhau quá sâu (nghi tệp hỏng).".to_string());
+    }
+    let mut offset = start;
+    while offset < end {
+        let (box_size, box_type, header_len) = read_mp4_box_header(stream, offset, end)?;
+        let payload_start = offset + header_len;
+        let payload_len = box_size - header_len;
+
+        if depth == 0 && matches!(&box_type, b"ftyp" | b"moov") {
+            *saw_valid_root = true;
+        }
+
+        if is_mp4_metadata_box(&box_type) {
+            stream
+                .seek(SeekFrom::Start(offset + 4))
+                .map_err(|e| format!("Lỗi seek đổi tên hộp metadata: {e}"))?;
+            stream
+                .write_all(b"free")
+                .map_err(|e| format!("Lỗi ghi tên hộp free: {e}"))?;
+            stream
+                .seek(SeekFrom::Start(payload_start))
+                .map_err(|e| format!("Lỗi seek xóa payload hộp metadata: {e}"))?;
+            write_zero_bytes(stream, payload_len)?;
+            report.boxes_cleared += 1;
+        } else if matches!(&box_type, b"mvhd" | b"tkhd" | b"mdhd") {
+            if payload_len >= 12 {
+                stream
+                    .seek(SeekFrom::Start(payload_start))
+                    .map_err(|e| format!("Lỗi seek đọc phiên bản header thời gian: {e}"))?;
+                let mut ver = [0u8; 1];
+                stream
+                    .read_exact(&mut ver)
+                    .map_err(|e| format!("Lỗi đọc phiên bản header thời gian: {e}"))?;
+                if ver[0] == 0 {
+                    stream
+                        .seek(SeekFrom::Start(payload_start + 4))
+                        .map_err(|e| format!("Lỗi seek xóa thời gian v0: {e}"))?;
+                    stream
+                        .write_all(&[0u8; 8])
+                        .map_err(|e| format!("Lỗi ghi 0 thời gian v0: {e}"))?;
+                    report.timestamps_zeroed += 1;
+                } else if ver[0] == 1 && payload_len >= 20 {
+                    stream
+                        .seek(SeekFrom::Start(payload_start + 4))
+                        .map_err(|e| format!("Lỗi seek xóa thời gian v1: {e}"))?;
+                    stream
+                        .write_all(&[0u8; 16])
+                        .map_err(|e| format!("Lỗi ghi 0 thời gian v1: {e}"))?;
+                    report.timestamps_zeroed += 1;
+                }
+            }
+        } else if &box_type == b"hdlr" && payload_len >= 12 {
+            stream
+                .seek(SeekFrom::Start(payload_start + 8))
+                .map_err(|e| format!("Lỗi seek đọc hdlr: {e}"))?;
+            let mut handler = [0u8; 4];
+            stream
+                .read_exact(&mut handler)
+                .map_err(|e| format!("Lỗi đọc loại track hdlr: {e}"))?;
+            if matches!(&handler, b"tmcd" | b"meta" | b"mebx" | b"gpmd" | b"camm") {
+                push_unique(&mut report.telemetry_tracks, format_box_name(&handler));
+            }
+        } else if is_mp4_container_box(&box_type) {
+            strip_mp4_range(
+                stream,
+                payload_start,
+                offset + box_size,
+                depth + 1,
+                report,
+                saw_valid_root,
+            )?;
+        }
+
+        offset += box_size;
+    }
+
+    if depth == 0 && !*saw_valid_root {
+        return Err("Tệp không phải định dạng MP4/MOV/M4V/3GP hợp lệ (thiếu hộp ftyp/moov).".to_string());
+    }
+    Ok(())
+}
+
+/// Xóa sạch metadata trong buffer MP4/MOV/M4V/3GP thuần Rust (lossless, giữ nguyên độ dài tệp).
+#[allow(dead_code)]
+pub fn strip_mp4_metadata_lossless(bytes: &[u8]) -> Result<(Vec<u8>, Mp4StripReport), String> {
+    if bytes.len() < 8 {
+        return Err("Tệp MP4/MOV quá ngắn hoặc bị hỏng.".to_string());
+    }
+    let mut buf = bytes.to_vec();
+    let len = buf.len() as u64;
+    let mut report = Mp4StripReport::default();
+    let mut saw_valid_root = false;
+    {
+        let mut cursor = Cursor::new(&mut buf);
+        strip_mp4_range(&mut cursor, 0, len, 0, &mut report, &mut saw_valid_root)?;
+    }
+    Ok((buf, report))
+}
+
+fn strip_mp4_file_lossless(dst_path: &Path) -> Result<Mp4StripReport, String> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dst_path)
+        .map_err(|e| format!("Không thể mở bản sao video để xóa metadata: {e}"))?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("Không thể đọc kích thước bản sao video: {e}"))?
+        .len();
+    if len < 8 {
+        return Err("Tệp video quá ngắn hoặc bị hỏng.".to_string());
+    }
+    let mut report = Mp4StripReport::default();
+    let mut saw_valid_root = false;
+    strip_mp4_range(&mut file, 0, len, 0, &mut report, &mut saw_valid_root)?;
+    file.flush()
+        .map_err(|e| format!("Lỗi đồng bộ dữ liệu bản sao video xuống ổ đĩa: {e}"))?;
+    Ok(report)
+}
+
+fn inspect_mp4_range<S: Read + Seek>(
+    stream: &mut S,
+    start: u64,
+    end: u64,
+    depth: usize,
+    summary: &mut VideoMetadataSummary,
+) -> Result<(), String> {
+    if depth > 12 {
+        return Ok(());
+    }
+    let mut offset = start;
+    while offset < end {
+        let Ok((box_size, box_type, header_len)) = read_mp4_box_header(stream, offset, end) else {
+            break;
+        };
+        let payload_start = offset + header_len;
+        let payload_len = box_size - header_len;
+
+        if is_mp4_metadata_box(&box_type) {
+            let name = format_box_name(&box_type);
+            push_unique(&mut summary.metadata_boxes, name);
+            let read_len = (payload_len as usize).min(65_536);
+            if read_len > 0 {
+                let mut sample = vec![0u8; read_len];
+                if stream.seek(SeekFrom::Start(payload_start)).is_ok()
+                    && stream.read_exact(&mut sample).is_ok()
+                {
+                    if summary.gps_raw.is_none() {
+                        if let Some(gps) = extract_iso6709_gps(&sample) {
+                            summary.has_gps = true;
+                            summary.gps_raw = Some(gps);
+                        }
+                    }
+                    let text_hints: &[(&[u8], &str)] = &[
+                        (b"http://ns.adobe.com/xap/", "Chứa gói Adobe XMP"),
+                        (b"com.apple.quicktime.make", "Chứa hãng máy Apple QuickTime"),
+                        (b"com.apple.quicktime.model", "Chứa model thiết bị Apple"),
+                        (b"com.apple.quicktime.software", "Chứa phiên bản hệ điều hành/phần mềm"),
+                        (b"com.apple.quicktime.location", "Chứa thẻ vị trí Apple QuickTime"),
+                    ];
+                    for (needle, label) in text_hints {
+                        if sample.windows(needle.len()).any(|w| w == *needle)
+                            && !summary.details.iter().any(|(_, v)| v == label)
+                        {
+                            summary.details.push(("Phát hiện".to_string(), (*label).to_string()));
+                        }
+                    }
+                }
+            }
+        } else if &box_type == b"mvhd" && payload_len >= 12 && summary.creation_time.is_none() {
+            if stream.seek(SeekFrom::Start(payload_start)).is_ok() {
+                let mut head = [0u8; 20];
+                let to_read = (payload_len as usize).min(20);
+                if stream.read_exact(&mut head[..to_read]).is_ok() {
+                    let secs = if head[0] == 0 {
+                        u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as u64
+                    } else if head[0] == 1 && to_read >= 12 {
+                        u64::from_be_bytes([
+                            head[4], head[5], head[6], head[7], head[8], head[9], head[10], head[11],
+                        ])
+                    } else {
+                        0
+                    };
+                    if let Some(dt) = format_mac_epoch(secs) {
+                        summary.creation_time = Some(dt);
+                    }
+                }
+            }
+        } else if &box_type == b"hdlr" && payload_len >= 12 {
+            if stream.seek(SeekFrom::Start(payload_start + 8)).is_ok() {
+                let mut handler = [0u8; 4];
+                if stream.read_exact(&mut handler).is_ok()
+                    && matches!(&handler, b"tmcd" | b"meta" | b"mebx" | b"gpmd" | b"camm")
+                {
+                    push_unique(&mut summary.telemetry_tracks, format_box_name(&handler));
+                }
+            }
+        } else if is_mp4_container_box(&box_type) {
+            let _ = inspect_mp4_range(stream, payload_start, offset + box_size, depth + 1, summary);
+        }
+
+        offset += box_size;
+    }
+    Ok(())
+}
+
+/// Bổ sung thẻ metadata chi tiết từ `ffprobe` (nếu có) cho mọi định dạng video (MP4/MOV/MKV/WebM/AVI).
+fn enrich_summary_with_ffprobe(path: &Path, summary: &mut VideoMetadataSummary) {
+    let Ok(output) = Command::new("ffprobe")
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(path)
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return;
+    };
+
+    if let Some(tags) = val
+        .get("format")
+        .and_then(|f| f.get("tags"))
+        .and_then(|t| t.as_object())
+    {
+        for (k, v) in tags {
+            let Some(v_str) = v.as_str() else {
+                continue;
+            };
+            let trimmed = v_str.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower_k = k.to_ascii_lowercase();
+            if (lower_k.contains("location") || lower_k.contains("gps")) && summary.gps_raw.is_none() {
+                summary.has_gps = true;
+                summary.gps_raw = Some(trimmed.to_string());
+            }
+            if lower_k.contains("creation_time") && summary.creation_time.is_none() {
+                summary.creation_time = Some(trimmed.to_string());
+            }
+            if !summary.details.iter().any(|(ek, _)| ek == k) && summary.details.len() < 20 {
+                summary.details.push((k.clone(), trimmed.to_string()));
+            }
+        }
+    }
+
+    if let Some(streams) = val.get("streams").and_then(|s| s.as_array()) {
+        for s in streams {
+            let codec_type = s.get("codec_type").and_then(|c| c.as_str()).unwrap_or("");
+            if codec_type == "data" {
+                let tag_name = s
+                    .get("codec_tag_string")
+                    .and_then(|c| c.as_str())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("data");
+                push_unique(&mut summary.telemetry_tracks, tag_name.to_string());
+            }
+        }
+    }
+}
+
+/// Kiểm tra metadata hiện có trong tệp video (chỉ đọc, bỏ qua `mdat` nên rất nhanh ngay cả với video vài GB).
+pub fn inspect_video_metadata(path: &Path) -> Result<VideoMetadataSummary, String> {
+    if !path.exists() || !path.is_file() {
+        return Err("Không tìm thấy tệp video.".to_string());
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !SUPPORTED_VIDEO_EXTS.contains(&ext.as_str()) {
+        return Err(format!(
+            "Định dạng video '.{ext}' chưa được hỗ trợ (hỗ trợ: {}).",
+            SUPPORTED_VIDEO_EXTS.join(", ")
+        ));
+    }
+
+    let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let filename = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ffmpeg_available = is_ffmpeg_available();
+    let exiftool_available = is_exiftool_available();
+
+    let mut summary = VideoMetadataSummary {
+        filename,
+        path: path.to_string_lossy().into_owned(),
+        format: ext.to_ascii_uppercase(),
+        size_bytes,
+        has_gps: false,
+        gps_raw: None,
+        creation_time: None,
+        metadata_boxes: Vec::new(),
+        telemetry_tracks: Vec::new(),
+        details: Vec::new(),
+        ffmpeg_available,
+        exiftool_available,
+    };
+
+    if is_iso_bmff_ext(&ext) {
+        if let Ok(mut file) = File::open(path) {
+            let _ = inspect_mp4_range(&mut file, 0, size_bytes, 0, &mut summary);
+        }
+    }
+
+    if ffmpeg_available {
+        enrich_summary_with_ffprobe(path, &mut summary);
+    }
+
+    Ok(summary)
+}
+
+/// Xóa sạch metadata của video không làm giảm chất lượng (lossless) và lưu bản sao mới vào `exif_map_clean/`.
+/// - Tầng 1: `ffmpeg` remux không nén lại (`-map 0:v? -map 0:a? -map 0:s? -map_metadata -1 -map_chapters -1 -fflags +bitexact -c copy`), cắt bỏ cả track timecode/GPS ẩn (`tmcd`, `gpmd`).
+/// - Tầng 2 (khi chưa cài `ffmpeg`): Bộ xử lý ISO-BMFF thuần Rust cho MP4/MOV/M4V/3GP (vô hiệu hóa hộp `udta`/`meta`/`uuid`/`XMP_`/`©*` thành `free` toàn byte 0 và đặt thời gian về 0).
+/// File gốc luôn giữ nguyên 100%, không bao giờ bị ghi đè.
+pub fn strip_video_metadata_copy(
+    src_path: &Path,
+    custom_name: Option<&str>,
+) -> Result<StripResult, String> {
+    if !src_path.exists() || !src_path.is_file() {
+        return Err("Không tìm thấy tệp video gốc.".to_string());
+    }
+    let ext = src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !SUPPORTED_VIDEO_EXTS.contains(&ext.as_str()) {
+        return Err(format!(
+            "Định dạng video '.{ext}' chưa được hỗ trợ (hỗ trợ: {}).",
+            SUPPORTED_VIDEO_EXTS.join(", ")
+        ));
+    }
+
+    let dst_path = next_copy_path_in_dir(src_path, "exif_map_clean", "clean", custom_name)?;
+    if let Some(parent) = dst_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Không thể tạo thư mục lưu bản sao video sạch: {e}"))?;
+    }
+
+    // Tầng 1: Ưu tiên ffmpeg lossless remux (sạch nhất, hỗ trợ cả MP4/MOV/MKV/WebM/AVI và cắt track dữ liệu ẩn)
+    if is_ffmpeg_available() {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-y", "-v", "error", "-i"])
+            .arg(src_path)
+            .args([
+                "-map",
+                "0:v?",
+                "-map",
+                "0:a?",
+                "-map",
+                "0:s?",
+                "-map_metadata",
+                "-1",
+                "-map_chapters",
+                "-1",
+                "-fflags",
+                "+bitexact",
+                "-flags:v",
+                "+bitexact",
+                "-flags:a",
+                "+bitexact",
+                "-c",
+                "copy",
+            ]);
+        if is_iso_bmff_ext(&ext) {
+            cmd.args(["-movflags", "+faststart"]);
+        }
+        cmd.arg(&dst_path);
+
+        if let Ok(output) = cmd.output() {
+            let ok_file = output.status.success()
+                && fs::metadata(&dst_path).map(|m| m.len() > 0).unwrap_or(false);
+            if ok_file {
+                // Khóa kép cho MP4/MOV: quét thêm 1 lượt thuần Rust để chắc chắn 0 hộp metadata & 0 timestamp
+                if is_iso_bmff_ext(&ext) {
+                    let _ = strip_mp4_file_lossless(&dst_path);
+                }
+                return Ok(StripResult {
+                    path: dst_path,
+                    method: "ffmpeg_lossless".to_string(),
+                    warning: None,
+                });
+            }
+            let _ = fs::remove_file(&dst_path);
+        }
+    }
+
+    // Tầng 2: Bộ xử lý ISO-BMFF thuần Rust cho MP4/MOV/M4V/3GP (không cần ffmpeg)
+    if is_iso_bmff_ext(&ext) {
+        fs::copy(src_path, &dst_path)
+            .map_err(|e| format!("Không thể sao chép tệp video gốc: {e}"))?;
+        let report = match strip_mp4_file_lossless(&dst_path) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = fs::remove_file(&dst_path);
+                return Err(err);
+            }
+        };
+        let warning = if !report.telemetry_tracks.is_empty() {
+            Some(format!(
+                "Đã xóa sạch GPS/metadata/thời gian trong container {ext} (lossless). Video có track dữ liệu phụ ({}); nên cài ffmpeg (`brew install ffmpeg`) để cắt bỏ hoàn toàn track này.",
+                report.telemetry_tracks.join(", ")
+            ))
+        } else {
+            None
+        };
+        return Ok(StripResult {
+            path: dst_path,
+            method: "lossless_mp4".to_string(),
+            warning,
+        });
+    }
+
+    // Định dạng MKV/WebM/AVI cần ffmpeg để remux sạch không giảm chất lượng
+    Err(format!(
+        "Định dạng video '.{ext}' cần công cụ ffmpeg để xóa metadata không nén lại (lossless). Trên macOS, chạy lệnh: brew install ffmpeg"
+    ))
 }
 
 #[cfg(test)]
@@ -920,4 +1628,131 @@ mod tests {
             u32::from_le_bytes([cleaned[4], cleaned[5], cleaned[6], cleaned[7]]) as usize;
         assert_eq!(new_riff_size, cleaned.len() - 8);
     }
+
+    fn make_mp4_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(size as usize);
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(box_type);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn build_synthetic_mp4() -> Vec<u8> {
+        // ftyp
+        let ftyp = make_mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isommp41");
+
+        // mvhd v0 với creation_time = 2026-10-22 (Mac epoch ~ 3_875_500_800) & modification_time khác 0
+        let mut mvhd_payload = vec![0u8; 100];
+        mvhd_payload[0] = 0; // version 0
+        let mac_ts: u32 = 3_875_500_800;
+        mvhd_payload[4..8].copy_from_slice(&mac_ts.to_be_bytes());
+        mvhd_payload[8..12].copy_from_slice(&mac_ts.to_be_bytes());
+        let mvhd = make_mp4_box(b"mvhd", &mvhd_payload);
+
+        // tkhd v1 (64-bit timestamps)
+        let mut tkhd_payload = vec![0u8; 96];
+        tkhd_payload[0] = 1; // version 1
+        let mac_ts64: u64 = 3_875_500_800;
+        tkhd_payload[4..12].copy_from_slice(&mac_ts64.to_be_bytes());
+        tkhd_payload[12..20].copy_from_slice(&mac_ts64.to_be_bytes());
+        let tkhd = make_mp4_box(b"tkhd", &tkhd_payload);
+
+        // hdlr giả dạng track timecode tmcd
+        let mut hdlr_payload = vec![0u8; 24];
+        hdlr_payload[8..12].copy_from_slice(b"tmcd");
+        let hdlr = make_mp4_box(b"hdlr", &hdlr_payload);
+        let mdia = make_mp4_box(b"mdia", &hdlr);
+
+        let mut trak_payload = Vec::new();
+        trak_payload.extend_from_slice(&tkhd);
+        trak_payload.extend_from_slice(&mdia);
+        let trak = make_mp4_box(b"trak", &trak_payload);
+
+        // udta chứa GPS ISO6709 + Apple QuickTime tags
+        let gps_box = make_mp4_box(&[0xA9, b'x', b'y', b'z'], b"\x00\x12\x15\xC7+21.0285+105.8542/");
+        let udta = make_mp4_box(b"udta", &gps_box);
+
+        // meta chứa thông tin thiết bị
+        let meta = make_mp4_box(b"meta", b"\x00\x00\x00\x00com.apple.quicktime.model=iPhone16Pro");
+
+        // uuid chứa Adobe XMP
+        let uuid = make_mp4_box(b"uuid", b"http://ns.adobe.com/xap/1.0/SECRET_CREATOR");
+
+        let mut moov_payload = Vec::new();
+        moov_payload.extend_from_slice(&mvhd);
+        moov_payload.extend_from_slice(&trak);
+        moov_payload.extend_from_slice(&udta);
+        moov_payload.extend_from_slice(&meta);
+        let moov = make_mp4_box(b"moov", &moov_payload);
+
+        let mdat = make_mp4_box(b"mdat", b"VIDEO_FRAME_PAYLOAD_KEEP_100_PERCENT");
+
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&ftyp);
+        mp4.extend_from_slice(&moov);
+        mp4.extend_from_slice(&uuid);
+        mp4.extend_from_slice(&mdat);
+        mp4
+    }
+
+    #[test]
+    fn test_format_mac_epoch_and_iso6709_gps() {
+        assert_eq!(format_mac_epoch(0), None);
+        assert_eq!(
+            format_mac_epoch(2_082_844_800),
+            Some("1970-01-01 00:00:00 UTC".to_string())
+        );
+        assert_eq!(
+            extract_iso6709_gps(b"prefix +21.0285+105.8542+015.0/ suffix"),
+            Some("+21.0285+105.8542+015.0/".to_string())
+        );
+    }
+
+    #[test]
+    fn test_strip_mp4_metadata_lossless_preserves_length_and_mdat_offset() {
+        let mp4 = build_synthetic_mp4();
+        let mdat_pos_before = mp4
+            .windows(4)
+            .position(|w| w == b"mdat")
+            .expect("Phải có hộp mdat");
+
+        let (cleaned, report) = strip_mp4_metadata_lossless(&mp4).unwrap();
+
+        // Độ dài và vị trí hộp mdat phải giữ nguyên tuyệt đối để stco/co64 không sai lệch
+        assert_eq!(cleaned.len(), mp4.len());
+        let mdat_pos_after = cleaned
+            .windows(4)
+            .position(|w| w == b"mdat")
+            .expect("Phải còn hộp mdat");
+        assert_eq!(mdat_pos_before, mdat_pos_after);
+        assert!(cleaned
+            .windows(36)
+            .any(|w| w == b"VIDEO_FRAME_PAYLOAD_KEEP_100_PERCENT"));
+
+        // Mọi dữ liệu nhạy cảm phải bị xóa sạch
+        assert!(!cleaned.windows(8).any(|w| w == b"+21.0285"));
+        assert!(!cleaned.windows(9).any(|w| w == b"iPhone16P"));
+        assert!(!cleaned.windows(14).any(|w| w == b"SECRET_CREATOR"));
+        assert!(!cleaned.windows(4).any(|w| w == b"udta" || w == b"meta" || w == b"uuid"));
+
+        // Báo cáo phải đếm đúng số hộp đã xóa, số timestamp đã đặt về 0 và phát hiện track tmcd
+        assert_eq!(report.boxes_cleared, 3);
+        assert_eq!(report.timestamps_zeroed, 2);
+        assert_eq!(report.telemetry_tracks, vec!["tmcd".to_string()]);
+
+        // Kiểm tra lại mvhd timestamp đã về 0
+        let mvhd_pos = cleaned.windows(4).position(|w| w == b"mvhd").unwrap();
+        assert_eq!(&cleaned[mvhd_pos + 8..mvhd_pos + 16], &[0u8; 8]);
+    }
+
+    #[test]
+    fn test_strip_mp4_corrupt_returns_err() {
+        assert!(strip_mp4_metadata_lossless(b"NOT_MP4").is_err());
+        assert!(strip_mp4_metadata_lossless(b"\x00\x00\x00\x99ftypisom").is_err());
+        // Hộp hợp lệ về kích thước nhưng không có ftyp/moov
+        let junk = make_mp4_box(b"free", b"hello");
+        assert!(strip_mp4_metadata_lossless(&junk).is_err());
+    }
+
 }
