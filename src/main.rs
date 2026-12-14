@@ -141,7 +141,9 @@ impl AppState {
     fn new_with_ocr_persist(port: u16, token: String, persist_disk: bool) -> Self {
         let csp_nonce = generate_random_token();
         let media_cookie_token = generate_random_token();
-        let rand_suffix = &csp_nonce[..12.min(csp_nonce.len())];
+        // Sinh hậu tố ngẫu nhiên độc lập (không tái sử dụng csp_nonce xuất hiện trong HTML)
+        let clip_rand = generate_random_token();
+        let rand_suffix = &clip_rand[..16.min(clip_rand.len())];
         let clipboard_temp_dir =
             env::temp_dir().join(format!("exif_map_clip_{}_{}", process::id(), rand_suffix));
         Self {
@@ -732,15 +734,9 @@ async fn main() {
         );
     }
 
-    // Dọn sạch thư mục tạm clipboard cũ (chỉ xóa nếu là thư mục thật, không đi theo symlink)
-    let legacy_clip_dir = env::temp_dir().join("exif_map_clipboard");
-    if fs::symlink_metadata(&legacy_clip_dir)
-        .map(|m| m.is_dir() && !m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        let _ = fs::remove_dir_all(&legacy_clip_dir);
-    }
+    // Dọn sạch mọi thư mục tạm clipboard sót lại từ các phiên trước (Ctrl+C, SIGTERM, đóng Terminal, crash...)
     let session_clip_dir = state.clipboard_temp_dir.clone();
+    cleanup_stale_clipboard_dirs(&session_clip_dir);
 
     let app = build_router(state);
 
@@ -753,10 +749,7 @@ async fn main() {
     eprintln!("Nhấn Ctrl+C để dừng server.");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            eprintln!("\nĐang tắt server và dọn sạch tệp tạm phiên...");
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("Lỗi chạy axum server");
 
@@ -766,6 +759,67 @@ async fn main() {
     {
         let _ = fs::remove_dir_all(&session_clip_dir);
     }
+}
+
+fn cleanup_stale_clipboard_dirs(current_session_dir: &Path) {
+    let temp_dir = env::temp_dir();
+    if let Ok(entries) = fs::read_dir(&temp_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path == current_session_dir {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name != "exif_map_clipboard" && !name.starts_with("exif_map_clip_") {
+                continue;
+            }
+            if fs::symlink_metadata(&path)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sighup = signal(SignalKind::hangup()).ok();
+        match (&mut sigterm, &mut sighup) {
+            (Some(t), Some(h)) => {
+                tokio::select! {
+                    _ = t.recv() => {}
+                    _ = h.recv() => {}
+                }
+            }
+            (Some(t), None) => {
+                let _ = t.recv().await;
+            }
+            (None, Some(h)) => {
+                let _ = h.recv().await;
+            }
+            (None, None) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    eprintln!("\nĐang tắt server và dọn sạch tệp tạm phiên...");
 }
 
 async fn serve_index(State(state): State<AppState>) -> impl IntoResponse {
@@ -2469,7 +2523,7 @@ async fn api_copy_uploaded_to_clipboard(
         {
             use std::io::Write;
             let mut opts = fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
@@ -2477,16 +2531,21 @@ async fn api_copy_uploaded_to_clipboard(
             }
             let mut f = opts
                 .open(&dst_path)
-                .map_err(|e| format!("Không thể tạo tệp tạm clipboard: {e}"))?;
-            f.write_all(&body)
-                .map_err(|e| format!("Không thể ghi tệp tạm clipboard: {e}"))?;
+                .map_err(|e| format!("Không thể tạo tệp tạm clipboard an toàn: {e}"))?;
+            if let Err(e) = f.write_all(&body) {
+                let _ = fs::remove_file(&dst_path);
+                return Err(format!("Không thể ghi tệp tạm clipboard: {e}"));
+            }
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o600));
         }
-        copy_file_to_clipboard(&dst_path)?;
+        if let Err(e) = copy_file_to_clipboard(&dst_path) {
+            let _ = fs::remove_file(&dst_path);
+            return Err(e);
+        }
         Ok(dst_path)
     })
     .await;

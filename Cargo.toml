@@ -1,6 +1,6 @@
 [package]
 name = "exif_map"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 license = "MIT"
 description = "Rust local server + Web UI quản lý ảnh EXIF, OCR gốc hệ điều hành (cache RAM mặc định / tùy chọn lưu mã hóa AEAD), sửa/xóa sạch EXIF Whitelist, xóa metadata video lossless và che mờ video theo khung hình / X giây, bảo mật API cục bộ và xuất GeoJSON"

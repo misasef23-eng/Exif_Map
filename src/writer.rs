@@ -213,23 +213,17 @@ pub fn restrict_private_file_permissions(path: &Path) {
 
 /// Ghi tệp mới với quyền riêng tư `0600` ngay từ lúc tạo trên Unix (tránh cửa sổ TOCTOU).
 fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(bytes)?;
-        restrict_private_file_permissions(path);
-        Ok(())
+        opts.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, bytes)
-    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    restrict_private_file_permissions(path);
+    Ok(())
 }
 
 /// Tạo thư mục đầu ra (`exif_map_clean` / `exif_map_edited`) một cách an toàn:
@@ -1309,7 +1303,7 @@ fn next_copy_path_in_dir(
 
     let mut candidate = out_dir.join(format!("{base_name}.{ext}"));
     let mut counter = 2u32;
-    while candidate.exists() {
+    while candidate.symlink_metadata().is_ok() {
         candidate = out_dir.join(format!("{base_name}_{counter}.{ext}"));
         counter += 1;
     }
@@ -2538,7 +2532,7 @@ pub fn censor_video_copy(
     let desired_stem = custom_stem.unwrap_or_else(|| format!("{base_stem}_mosaic"));
     let mut dst_path = out_dir.join(format!("{desired_stem}.mp4"));
     let mut n: u32 = 2;
-    while dst_path.exists() {
+    while dst_path.symlink_metadata().is_ok() {
         dst_path = out_dir.join(format!("{desired_stem}_{n}.mp4"));
         n += 1;
     }
@@ -3274,6 +3268,26 @@ exit 0
         write_private_file(&out_file, b"hello").expect("Phải ghi được tệp riêng tư");
         let file_mode = fs::metadata(&out_file).unwrap().permissions().mode() & 0o777;
         assert_eq!(file_mode, 0o600, "Tệp đầu ra phải có quyền 0600");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_private_file_rejects_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("exif_map_file_symlink_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let outside_target = dir.join("should_not_be_created.jpg");
+        let dangling_link = dir.join("dangling_out.jpg");
+        symlink(&outside_target, &dangling_link).unwrap();
+
+        let err = write_private_file(&dangling_link, b"secret")
+            .expect_err("Phải từ chối ghi qua symlink treo ở cấp tệp");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!outside_target.exists(), "Không được tạo tệp đích ngoài ý muốn");
 
         let _ = fs::remove_dir_all(&dir);
     }
