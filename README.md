@@ -9,7 +9,9 @@
 ## Tính năng chính
 
 * **Bản đồ tràn viền kiểu Apple Photos:** Hiển thị ảnh dưới dạng ghim vuông bo góc viền trắng có mũi nhọn; các ảnh gần nhau tự động gom cụm kèm bộ đếm số lượng ảnh và tách cụm mượt mà khi phóng to.
-* **OCR gốc hệ điều hành + Cache cục bộ:** Nhận diện chữ trong ảnh trực tiếp trên máy (macOS dùng **Apple Vision `vi-VN` + `en-US`**, Windows dùng **`Windows.Media.Ocr`**, Linux dùng **Tesseract**) và lưu kết quả vào `.exif_map_ocr_cache.json` theo kích thước + thời gian sửa đổi file để các lần quét sau gần như tức thì.
+* **OCR gốc hệ điều hành + Cache 2 chế độ an toàn riêng tư (v0.7.4):** Nhận diện chữ trong ảnh trực tiếp trên máy (macOS **Apple Vision `vi-VN` + `en-US`**, Windows **`Windows.Media.Ocr`**, Linux **Tesseract**):
+  1. **Mặc định — Chỉ lưu trên RAM (Zero-disk):** Không ghi bất kỳ chữ nhạy cảm nào ra ổ cứng; tắt server là sạch 100%. *(Đánh đổi: mỗi lần mở lại sẽ phải chạy OCR lại từ đầu — với Apple Vision trên thư mục nhiều ảnh có thể mất vài phút; tích ô **Lưu cache OCR mã hóa** ngay dưới nút **OCR** trong bảng bên trái hoặc chạy với `--persist-ocr-cache` nếu muốn giữ lại).*
+  2. **Tùy chọn — Lưu đĩa mã hóa AEAD (`--persist-ocr-cache` hoặc bật ngay trên Web UI):** Mã hóa bằng **ChaCha20-Poly1305** (nonce ngẫu nhiên mới mỗi lần ghi, **lưu cuốn chiếu mỗi 5 ảnh mới** để không mất tiến độ nếu tắt app giữa chừng), lưu ở thư mục Cache chuẩn hệ điều hành (`~/Library/Caches/exif_map/ocr_cache.enc`, quyền `0700`/`0600`; có thể đổi bằng biến môi trường `EXIF_MAP_OCR_CACHE_DIR`). Có sẵn nút **Xóa cache** an toàn (chặn đợt OCR đang chạy ghi ngược lại) và cảnh báo dọn file `.exif_map_ocr_cache.json` cũ nếu còn sót.
 * **Tìm kiếm nội dung chữ trong ảnh (hỗ trợ không dấu tiếng Việt):** Nhập `"nội dung A"` hoặc `"noi dung a"` vào ô tìm kiếm để lọc ngay những ảnh chứa chữ tương ứng và cập nhật đồng bộ các ghim trên bản đồ.
 * **Không sửa file gốc (Non-destructive):** Ngăn kéo kính mờ thu gọn được ở cạnh trái hỗ trợ xem dạng lưới/danh sách, lọc theo trạng thái GPS (`Tất cả`, `Có GPS`, `Không GPS`, `Đã chọn`, `Có chữ OCR`), lọc theo mẫu máy ảnh và sắp xếp theo thời gian chụp. Không bao giờ sửa đổi, di chuyển hay xóa tệp ảnh/video gốc.
 * **Kéo thả trực tiếp:** Kéo thả từng ảnh hoặc cả thư mục (bao gồm thư mục con) vào ngăn kéo hoặc thả thẳng lên bất kỳ vị trí nào trên bản đồ.
@@ -29,7 +31,7 @@
 * **Đặt tên tệp tùy chỉnh, Copy ảnh kèm EXIF & Che mờ Pixel (Mosaic):** Đặt tên tệp tùy ý trước khi tải/lưu bản sao, sao chép tệp ảnh giữ nguyên 100% EXIF vào clipboard hệ điều hành (macOS/Windows/Linux) và vẽ hiệu ứng che mờ ô vuông (cọ tự do hoặc khung chữ nhật, chỉnh kích thước ô pixel, hoàn tác, tùy chọn giữ/xóa EXIF).
 * **Xuất chuẩn GeoJSON (RFC 7946):** Xem trước mã JSON, sao chép nhanh hoặc tải tệp `exif_map.geojson` theo đúng thứ tự tọa độ `[kinh_độ, vĩ_độ]` (kèm `độ_cao` và `ocr_text` nếu có).
 
-## Lưu ý đóng gói & biên dịch (v0.7.2)
+## Lưu ý đóng gói & biên dịch (v0.7.4)
 
 * Tên package trong `Cargo.toml` đã chuẩn hóa theo quy ước Rust thành `exif_map`, nên file biên dịch bản release sẽ là `target/release/exif_map` (thay vì `Exif_Map`).
 * Khi đẩy dự án lên Git, nên chạy `cargo test` để tạo `Cargo.lock` và **commit luôn `Cargo.lock`** để đảm bảo build tái lập.
@@ -48,14 +50,15 @@
 
 ```text
 Exif_Map/
-├── Cargo.toml        # Khai báo package exif_map (v0.7.2, binary release: target/release/exif_map) và các crate phụ thuộc
+├── .gitignore        # Chặn commit nhầm cache OCR, /target và thư mục bản sao đầu ra
+├── Cargo.toml        # Khai báo package exif_map (v0.7.4, binary release: target/release/exif_map) và các crate phụ thuộc
 ├── README.md         # Tài liệu hướng dẫn chi tiết
 ├── assets/
 │   ├── demo.jpg              # Ảnh minh họa giao diện bản đồ tổng quan Exif_Map
 │   └── demo_exif_detail.jpg  # Ảnh demo thực tế xem chi tiết EXIF trên nền vệ tinh
 ├── src/
 │   ├── main.rs       # Máy chủ cục bộ Axum (không sửa file gốc), middleware bảo mật, API ảnh/video/OCR + CLI
-│   ├── ocr.rs        # Module OCR gốc hệ điều hành (macOS Vision / Windows WinRT qua env var / Linux Tesseract) + JSON cache
+│   ├── ocr.rs        # Module OCR gốc hệ điều hành (macOS Vision / Windows WinRT qua env var / Linux Tesseract) + cache AEAD ChaCha20-Poly1305
 │   └── writer.rs     # Module ghi/xóa EXIF Whitelist, xóa metadata & che mờ video, copy clipboard
 └── web/
     ├── index.html    # Giao diện Web UI tự lưu trữ (nhúng vào binary bằng include_str!)
@@ -74,7 +77,7 @@ cargo run
 
 Mở trình duyệt tại `http://127.0.0.1:3030` (hoặc đổi cổng bằng `cargo run -- --serve 8080`). Trong thanh quản lý bên trái:
 1. Nhập đường dẫn thư mục ảnh trên máy (ví dụ `/Users/ban/Pictures/Travel`) rồi bấm **Quét**.
-2. Bấm **OCR** để chạy nhận diện chữ nền; kết quả tự động lưu vào `.exif_map_ocr_cache.json`.
+2. Bấm **OCR** để chạy nhận diện chữ nền. Mặc định kết quả chỉ giữ trên **RAM** (tắt server sẽ xóa sạch và lần sau phải OCR lại). Nếu muốn giữ lại giữa các lần mở, tích ô **Lưu cache OCR mã hóa** ngay dưới nút **OCR** hoặc khởi chạy với `cargo run -- --persist-ocr-cache`.
 3. Gõ từ khóa cần tìm (có dấu hoặc không dấu) vào ô tìm kiếm để lọc ảnh và ghim bản đồ.
 
 ### 2. Chạy chế độ dòng lệnh (CLI)
@@ -104,8 +107,11 @@ cargo test
 | :--- | :--- | :--- |
 | `GET` | `/` | Trả về giao diện Web UI (`web/index.html`). |
 | `POST` | `/api/scan` | Nhận JSON `{ "folder": "/duong/dan" }`, quét EXIF (không sửa file gốc), nạp OCR từ cache và trả header `X-Exif-Map-Exiftool`. |
-| `POST` | `/api/ocr/start` | Khởi chạy tác vụ nền quét OCR hệ điều hành cho toàn bộ ảnh chưa có trong cache và tự lưu `.exif_map_ocr_cache.json`. |
+| `POST` | `/api/ocr/start` | Khởi chạy tác vụ nền quét OCR hệ điều hành cho toàn bộ ảnh chưa có trong cache (tự lưu cuốn chiếu mỗi 5 ảnh khi bật lưu đĩa mã hóa). |
 | `GET` | `/api/ocr/status` | Trả về tiến độ quét OCR (`done`, `total`, `fromCache`, `errors`) kèm danh sách ảnh đã cập nhật `ocrText`. |
+| `GET` | `/api/ocr/cache/status` | Trả về trạng thái chế độ cache OCR hiện tại (`memory` / `encrypted_disk`), số mục đã lưu, đường dẫn và phát hiện file cache cũ. |
+| `POST` | `/api/ocr/cache/mode` | Bật/tắt chế độ lưu đĩa mã hóa AEAD (`{ "persist": true|false }`, yêu cầu `X-Exif-Map-Token`). |
+| `POST` | `/api/ocr/cache/clear` | Xóa sạch cache OCR trên RAM & `ocr_cache.enc`, tăng bộ đếm thế hệ để chặn đợt OCR đang chạy ghi ngược lại (tùy chọn `removeLegacy: true`). |
 | `GET` | `/api/search?q=...` | Tìm kiếm ảnh theo tên, máy ảnh hoặc chữ OCR (hỗ trợ tiếng Việt không dấu). |
 | `GET` | `/api/photos` | Trả về danh sách ảnh trong phiên hiện tại. |
 | `GET` | `/api/photo/{id}` | Trả về nội dung tệp ảnh theo `id` đã lập chỉ mục (chặn truy cập đường dẫn tùy ý). |
@@ -152,7 +158,11 @@ cargo test
 
 * **Bảo mật cục bộ & Không phụ thuộc CDN:** Toàn bộ thư viện giao diện (Tailwind, Leaflet, Lucide) được đóng gói sẵn trong `web/vendor/` và nhúng trực tiếp vào binary Rust (không tải script hay font từ bên thứ ba). Máy chủ áp dụng `Content-Security-Policy` kèm `nonce` ngẫu nhiên, kiểm tra `Host`/`Origin`/`Sec-Fetch-Site` và xác thực `X-Exif-Map-Token` 256-bit cho mọi API ghi/quét.
 * **Mặc định Xóa tuyệt đối (Re-encode):** Tùy chọn **Xóa tuyệt đối (Re-encode)** được bật sẵn để vẽ lại pixel thuần (sạch 100% EXIF/XMP/IPTC/MakerNote cho ảnh nhạy cảm); bạn có thể bỏ tích nếu muốn xuất bản sao lossless không nén lại.
-* **An toàn dữ liệu:** Ứng dụng không bao giờ sửa hay xóa ảnh gốc; chỉ tạo một tệp cache nhỏ `.exif_map_ocr_cache.json` trong thư mục chạy chương trình để tăng tốc các lần tìm kiếm sau.
+* **An toàn dữ liệu:** Ứng dụng không bao giờ sửa hay xóa ảnh/video gốc; mọi bản sửa metadata, xóa EXIF hay che mờ đều lưu sang bản sao mới trong `exif_map_edited/` hoặc `exif_map_clean/`.
+* **Bảo mật & Giới hạn của Cache OCR (Threat Model):**
+  * **Mặc định chỉ lưu RAM:** Không ghi bất kỳ nội dung OCR nào ra ổ cứng. Đánh đổi là mỗi lần tắt mở lại server sẽ phải OCR lại từ đầu (nhất là Apple Vision trên macOS chạy khá chậm với nhiều ảnh). Để giữ lại cache giữa các lần mở, bật công tắc **Lưu cache OCR mã hóa** ngay dưới nút **OCR** trong bảng bên trái hoặc chạy với cờ `--persist-ocr-cache`.
+  * **Phạm vi bảo vệ của chế độ Lưu đĩa mã hóa (AEAD ChaCha20-Poly1305):** Giúp bảo vệ nội dung chữ nhạy cảm khi sao lưu ổ cứng (Time Machine / cloud backup), tránh đẩy nhầm lên Git/thư mục dự án, và chặn các tài khoản khác trên cùng máy đọc file (quyền `0700`/`0600`). Tuy nhiên, **mã hóa này KHÔNG chống được phần mềm độc hại đang chạy dưới chính tài khoản người dùng của bạn** — vì trên macOS tiến trình cùng user gọi `/usr/bin/security` vẫn có thể đọc lại khóa từ Keychain mà không bị hỏi, trên Windows tiến trình cùng user gọi được DPAPI `CurrentUser`, và trên Linux khóa nằm ở tệp `$XDG_DATA_HOME/exif_map/ocr_cache.key` quyền `0600`.
+  * **Hành vi khi bấm "Xóa cache":** Xóa toàn bộ dữ liệu trên RAM và tệp `ocr_cache.enc` trên đĩa (đồng thời chặn đợt OCR đang chạy ghi ngược lại). Mục khóa trong Keychain/DPAPI vẫn được giữ lại (không chứa dữ liệu ảnh, không nguy hiểm, giúp lần sau bật lại đỡ bị hệ điều hành hỏi quyền lại). Nếu bạn muốn xóa hẳn mục khóa này trên macOS, chạy lệnh: `security delete-generic-password -s exif_map.ocr_cache -a default`.
 * **Ảnh bị mất EXIF:** Các ảnh gửi qua Zalo, Messenger, Facebook thường bị xóa EXIF nên sẽ hiển thị ở mục **Không GPS**, nhưng vẫn được quét OCR và tìm kiếm chữ bình thường.
 * **Thứ tự tọa độ:** Chuẩn GeoJSON (RFC 7946) luôn đặt `[longitude, latitude]` (kinh độ trước, vĩ độ sau).
 * **Cảnh báo quyền riêng tư với HEIC, TIFF, AVIF:** Nếu máy chưa cài `exiftool`, ứng dụng sẽ fallback sang `little_exif` cho các định dạng HEIC/HEIF, TIFF và AVIF — cách này có thể chưa xóa sạch hoàn toàn các trường nằm ngoài khối EXIF chuẩn như **XMP, IPTC hoặc MakerNote** (ứng dụng sẽ hiện cảnh báo màu vàng khi gặp trường hợp này). Với ảnh nhạy cảm, hãy **bật tùy chọn "Xóa tuyệt đối (Re-encode)"** ngay trên giao diện, hoặc cài sẵn `exiftool` (`brew install exiftool` trên macOS, `winget install OliverBetz.ExifTool` trên Windows, `sudo apt install libimage-exiftool-perl` trên Linux) để hệ thống tự động gọi `exiftool -all=` và kiểm tra lại trước khi chia sẻ.

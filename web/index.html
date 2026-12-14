@@ -226,6 +226,35 @@
         <button id="btnServerScan" type="button" class="px-2.5 py-1.5 text-xs font-semibold rounded-xl bg-slate-900 hover:bg-slate-800 text-white shrink-0 transition">Quét</button>
         <button id="btnServerOcr" type="button" class="px-2.5 py-1.5 text-xs font-semibold rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white shrink-0 transition">OCR</button>
       </div>
+      <div class="mt-2 flex items-center justify-between gap-1.5 text-[10px]">
+        <label id="ocrPersistLabel" class="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer select-none min-w-0">
+          <input id="ocrPersistToggle" type="checkbox" class="w-3.5 h-3.5 accent-indigo-600 rounded cursor-pointer shrink-0" />
+          <span class="truncate">Lưu cache OCR mã hóa</span>
+        </label>
+        <div class="flex items-center gap-1 shrink-0">
+          <span id="ocrCacheModeBadge" class="px-1.5 py-0.5 rounded-full font-semibold bg-emerald-100 text-emerald-800 cursor-help">Chỉ RAM</span>
+          <button id="btnOcrCacheInfo" type="button" aria-label="Xem lưu ý bảo mật cache OCR" class="w-5 h-5 inline-flex items-center justify-center rounded-full border border-slate-200 bg-white hover:bg-amber-50 hover:border-amber-300 text-slate-500 hover:text-amber-700 transition">
+            <i data-lucide="info" class="w-3 h-3"></i>
+          </button>
+          <button id="btnClearOcrCache" type="button" class="px-1.5 py-0.5 rounded-lg border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 text-slate-600 font-medium transition">Xóa cache</button>
+        </div>
+      </div>
+      <div id="ocrCacheNoticeBox" class="hidden mt-2 p-2.5 rounded-xl border text-[10px] leading-relaxed transition-all shadow-sm bg-amber-50/95 border-amber-200 text-amber-950">
+        <div class="flex items-start justify-between gap-2">
+          <div class="flex items-start gap-1.5 min-w-0">
+            <i data-lucide="shield-alert" class="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5"></i>
+            <div class="min-w-0">
+              <p id="ocrCacheNoticeTitle" class="font-semibold text-amber-900"></p>
+              <p id="ocrCacheNoticeBody" class="mt-0.5 text-amber-900/90"></p>
+            </div>
+          </div>
+          <button id="btnCloseOcrNotice" type="button" aria-label="Đóng thông báo" class="text-amber-700/70 hover:text-amber-950 px-1 rounded leading-none text-xs shrink-0">&times;</button>
+        </div>
+      </div>
+      <div id="ocrLegacyWarnBox" class="hidden mt-2 p-2 rounded-xl bg-amber-50 border border-amber-200 text-[10px] text-amber-900 flex items-center justify-between gap-2">
+        <span class="leading-snug">Phát hiện file cache cũ không mã hóa <code>.exif_map_ocr_cache.json</code> trong thư mục chạy lệnh.</span>
+        <button id="btnDeleteLegacyOcrCache" type="button" class="px-2 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold shrink-0 transition">Xóa file cũ</button>
+      </div>
       <div id="ocrProgressWrap" class="hidden mt-2">
         <div class="flex items-center justify-between text-[10px] text-emerald-900 mb-1">
           <span id="ocrProgressLabel">Đang nhận diện chữ...</span>
@@ -2407,7 +2436,13 @@
           return;
         }
         document.getElementById('ocrProgressWrap').classList.remove('hidden');
-        showToast('Đang chạy OCR hệ điều hành (tự động dùng cache nếu có)...');
+        if (ocrCacheState && !ocrCacheState.persistDisk) {
+          showOcrCacheNotice('ram_run', false);
+          showToast('Đang chạy OCR (Chỉ RAM — tắt server sẽ mất cache). Bật "Lưu cache OCR mã hóa" ngay bên dưới nếu muốn giữ lại.', 5200);
+        } else {
+          showOcrCacheNotice('encrypt', false);
+          showToast('Đang chạy OCR hệ điều hành (tự động lưu mã hóa cuốn chiếu mỗi 5 ảnh)...', 4200);
+        }
         startOcrPolling();
       } catch (_err) {
         showToast('Không kết nối được Rust local server.');
@@ -2435,6 +2470,7 @@
           }
           if (!prog.running) {
             clearInterval(ocrPollTimer);
+            refreshOcrCacheStatus();
             showToast(`OCR hoàn tất ${prog.done}/${prog.total} ảnh (từ cache: ${prog.fromCache}).`);
           }
         } catch (_e) {
@@ -2443,12 +2479,253 @@
       }, 900);
     }
 
+    let ocrCacheState = {
+      persistDisk: false,
+      mode: 'memory',
+      entriesCount: 0,
+      cachePath: '',
+      keyStorage: 'ChaCha20-Poly1305',
+      diskFileExists: false,
+      legacyPlaintextFound: false
+    };
+    let ocrNoticePinned = false;
+    let ocrNoticeHideTimer = null;
+
+    function getOcrCacheNoticeContent(topic) {
+      const isDisk = Boolean(ocrCacheState && ocrCacheState.persistDisk);
+      const storage = (ocrCacheState && ocrCacheState.keyStorage) || 'AEAD ChaCha20-Poly1305';
+      const pathHint = ocrCacheState && ocrCacheState.cachePath ? ` Vị trí: ${ocrCacheState.cachePath}.` : '';
+
+      if (topic === 'ram_run' || (topic === 'ram' && !isDisk)) {
+        return {
+          tone: 'amber',
+          title: 'Đang dùng chế độ Chỉ lưu RAM (mặc định)',
+          body: 'Nội dung chữ OCR không được ghi ra ổ cứng — tắt server sẽ mất cache và lần mở sau phải OCR lại từ đầu (macOS Vision khá chậm với nhiều ảnh). Hãy tích "Lưu cache OCR mã hóa" ngay bên dưới (hoặc chạy với --persist-ocr-cache) nếu muốn giữ kết quả.'
+        };
+      }
+      if (topic === 'encrypt' || (topic === 'badge' && isDisk)) {
+        return {
+          tone: 'indigo',
+          title: `Lưu đĩa mã hóa (${storage}) — Lưu ý giới hạn bảo mật`,
+          body: `Tự động lưu cuốn chiếu mỗi 5 ảnh để không mất tiến độ nếu tắt app giữa chừng. Mã hóa chống lộ chữ khi sao lưu ổ cứng, đồng bộ cloud hoặc tài khoản khác đọc file — nhưng KHÔNG chống được phần mềm độc hại chạy dưới chính tài khoản máy hiện tại của bạn.${pathHint}`
+        };
+      }
+      if (topic === 'clear') {
+        return {
+          tone: 'rose',
+          title: 'Xóa cache OCR an toàn (kể cả khi đang quét)',
+          body: 'Xóa sạch toàn bộ cache trên RAM và tệp ocr_cache.enc trên đĩa, đồng thời chặn đợt OCR đang chạy ghi ngược lại. Lưu ý: khóa mã hóa trong Keychain/DPAPI vẫn được giữ lại (không nguy hiểm, giúp lần sau bật lại đỡ hỏi cấp quyền lại).'
+        };
+      }
+      return {
+        tone: 'amber',
+        title: isDisk ? 'Cache OCR mã hóa đang bật' : 'Cache OCR mặc định chỉ lưu RAM',
+        body: isDisk
+          ? `Đang lưu cuốn chiếu mỗi 5 ảnh (${storage}). Chống lộ file backup/cloud nhưng không chống mã độc chạy cùng tài khoản user.${pathHint}`
+          : 'Tắt server là xóa sạch cache (lần sau phải OCR lại). Tích "Lưu cache OCR mã hóa" nếu muốn giữ lại giữa các phiên.'
+      };
+    }
+
+    function showOcrCacheNotice(topic, pinned = false) {
+      const box = document.getElementById('ocrCacheNoticeBox');
+      const titleEl = document.getElementById('ocrCacheNoticeTitle');
+      const bodyEl = document.getElementById('ocrCacheNoticeBody');
+      if (!box || !titleEl || !bodyEl) return;
+
+      clearTimeout(ocrNoticeHideTimer);
+      if (pinned) ocrNoticePinned = true;
+
+      const info = getOcrCacheNoticeContent(topic);
+      titleEl.textContent = info.title;
+      bodyEl.textContent = info.body;
+
+      box.classList.remove(
+        'hidden',
+        'bg-amber-50/95', 'border-amber-200', 'text-amber-950',
+        'bg-indigo-50/95', 'border-indigo-200', 'text-indigo-950',
+        'bg-rose-50/95', 'border-rose-200', 'text-rose-950'
+      );
+      if (info.tone === 'indigo') {
+        box.classList.add('bg-indigo-50/95', 'border-indigo-200', 'text-indigo-950');
+        titleEl.className = 'font-semibold text-indigo-900';
+        bodyEl.className = 'mt-0.5 text-indigo-900/90';
+      } else if (info.tone === 'rose') {
+        box.classList.add('bg-rose-50/95', 'border-rose-200', 'text-rose-950');
+        titleEl.className = 'font-semibold text-rose-900';
+        bodyEl.className = 'mt-0.5 text-rose-900/90';
+      } else {
+        box.classList.add('bg-amber-50/95', 'border-amber-200', 'text-amber-950');
+        titleEl.className = 'font-semibold text-amber-900';
+        bodyEl.className = 'mt-0.5 text-amber-900/90';
+      }
+    }
+
+    function scheduleHideOcrCacheNotice(delayMs = 240) {
+      if (ocrNoticePinned) return;
+      clearTimeout(ocrNoticeHideTimer);
+      ocrNoticeHideTimer = setTimeout(() => {
+        if (ocrNoticePinned) return;
+        const box = document.getElementById('ocrCacheNoticeBox');
+        if (box) box.classList.add('hidden');
+      }, delayMs);
+    }
+
+    function renderOcrCacheStatus(st) {
+      if (!st) return;
+      ocrCacheState = { ...ocrCacheState, ...st };
+      const toggle = document.getElementById('ocrPersistToggle');
+      const badge = document.getElementById('ocrCacheModeBadge');
+      const legacyBox = document.getElementById('ocrLegacyWarnBox');
+      if (toggle) toggle.checked = Boolean(st.persistDisk);
+      if (badge) {
+        const countSuffix = st.entriesCount > 0 ? ` · ${st.entriesCount}` : '';
+        if (st.persistDisk) {
+          badge.className = 'px-1.5 py-0.5 rounded-full font-semibold bg-indigo-100 text-indigo-800 cursor-help';
+          badge.textContent = `Mã hóa đĩa${countSuffix}`;
+        } else {
+          badge.className = 'px-1.5 py-0.5 rounded-full font-semibold bg-emerald-100 text-emerald-800 cursor-help';
+          badge.textContent = `Chỉ RAM${countSuffix}`;
+        }
+      }
+      if (legacyBox) {
+        legacyBox.classList.toggle('hidden', !st.legacyPlaintextFound);
+      }
+    }
+
+    async function refreshOcrCacheStatus() {
+      if (window.location.protocol !== 'http:' && window.location.protocol !== 'https:') return;
+      try {
+        const res = await apiFetch('/api/ocr/cache/status');
+        if (!res.ok) return;
+        const st = await res.json();
+        renderOcrCacheStatus(st);
+      } catch (_e) {
+        // Bỏ qua khi đang mở ngoại tuyến không có Rust server
+      }
+    }
+
+    async function handleToggleOcrPersist(e) {
+      const toggle = e.target;
+      const wantPersist = Boolean(toggle.checked);
+      toggle.disabled = true;
+      try {
+        const res = await apiFetch('/api/ocr/cache/mode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ persist: wantPersist })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          toggle.checked = !wantPersist;
+          showToast(data.error || 'Không thể đổi chế độ cache OCR.', 5500);
+          return;
+        }
+        renderOcrCacheStatus(data);
+        showOcrCacheNotice(data.persistDisk ? 'encrypt' : 'ram', false);
+        showToast(
+          data.persistDisk
+            ? `Đã bật lưu mã hóa (${data.keyStorage}, lưu cuốn chiếu mỗi 5 ảnh). Lưu ý: không chống mã độc chạy cùng tài khoản máy.`
+            : 'Đã chuyển về Chỉ lưu RAM — tắt server sẽ mất cache và lần sau phải OCR lại.',
+          5200
+        );
+      } catch (_err) {
+        toggle.checked = !wantPersist;
+        showToast('Không kết nối được Rust local server để đổi chế độ cache OCR.');
+      } finally {
+        toggle.disabled = false;
+      }
+    }
+
+    async function handleClearOcrCache(removeLegacy = false) {
+      const msg = removeLegacy
+        ? 'Xóa tệp cache cũ không mã hóa (.exif_map_ocr_cache.json) và dọn toàn bộ cache OCR hiện tại?'
+        : 'Xóa sạch toàn bộ cache OCR (trên RAM và tệp ocr_cache.enc trên đĩa nếu có)? Lưu ý: khóa trong Keychain/DPAPI vẫn được giữ lại cho lần bật sau.';
+      if (!window.confirm(msg)) return;
+      try {
+        const res = await apiFetch('/api/ocr/cache/clear', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ removeLegacy })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast(data.error || 'Không thể xóa cache OCR.');
+          return;
+        }
+        if (data.status) renderOcrCacheStatus(data.status);
+        showOcrCacheNotice('clear', false);
+        let toastText = removeLegacy && data.legacyRemoved
+          ? 'Đã xóa tệp cache cũ không mã hóa và dọn sạch cache OCR.'
+          : 'Đã xóa sạch toàn bộ cache OCR (khóa Keychain/DPAPI vẫn giữ lại an toàn).';
+        if (data.clearedWhileOcrRunning) {
+          toastText += ' Đợt OCR đang chạy sẽ không ghi ngược lại vào cache.';
+        }
+        showToast(toastText, 5200);
+      } catch (_err) {
+        showToast('Không kết nối được Rust local server để xóa cache OCR.');
+      }
+    }
+
+    function bindOcrCacheNoticeInteractions() {
+      const bindings = [
+        ['btnServerOcr', () => (ocrCacheState.persistDisk ? 'encrypt' : 'ram_run')],
+        ['ocrPersistLabel', () => 'encrypt'],
+        ['ocrCacheModeBadge', () => (ocrCacheState.persistDisk ? 'badge' : 'ram')],
+        ['btnClearOcrCache', () => 'clear']
+      ];
+      for (const [elId, topicFn] of bindings) {
+        const el = document.getElementById(elId);
+        if (!el) continue;
+        el.addEventListener('mouseenter', () => {
+          if (!ocrNoticePinned) showOcrCacheNotice(topicFn(), false);
+        });
+        el.addEventListener('focusin', () => {
+          if (!ocrNoticePinned) showOcrCacheNotice(topicFn(), false);
+        });
+        el.addEventListener('mouseleave', () => scheduleHideOcrCacheNotice(260));
+        el.addEventListener('focusout', () => scheduleHideOcrCacheNotice(260));
+      }
+
+      const box = document.getElementById('ocrCacheNoticeBox');
+      if (box) {
+        box.addEventListener('mouseenter', () => clearTimeout(ocrNoticeHideTimer));
+        box.addEventListener('mouseleave', () => scheduleHideOcrCacheNotice(220));
+      }
+
+      const infoBtn = document.getElementById('btnOcrCacheInfo');
+      if (infoBtn) {
+        infoBtn.addEventListener('click', () => {
+          const noticeBox = document.getElementById('ocrCacheNoticeBox');
+          if (ocrNoticePinned && noticeBox && !noticeBox.classList.contains('hidden')) {
+            ocrNoticePinned = false;
+            noticeBox.classList.add('hidden');
+          } else {
+            showOcrCacheNotice(ocrCacheState.persistDisk ? 'encrypt' : 'ram', true);
+          }
+        });
+      }
+
+      const closeBtn = document.getElementById('btnCloseOcrNotice');
+      if (closeBtn) {
+        closeBtn.addEventListener('click', () => {
+          ocrNoticePinned = false;
+          const noticeBox = document.getElementById('ocrCacheNoticeBox');
+          if (noticeBox) noticeBox.classList.add('hidden');
+        });
+      }
+    }
+
     window.addEventListener('DOMContentLoaded', () => {
       document.getElementById('btnServerScan').addEventListener('click', serverScanFolder);
       document.getElementById('btnServerOcr').addEventListener('click', serverStartOcr);
       document.getElementById('serverFolderInput').addEventListener('keydown', (e) => {
         if (e.key === 'Enter') serverScanFolder();
       });
+      document.getElementById('ocrPersistToggle').addEventListener('change', handleToggleOcrPersist);
+      document.getElementById('btnClearOcrCache').addEventListener('click', () => handleClearOcrCache(false));
+      document.getElementById('btnDeleteLegacyOcrCache').addEventListener('click', () => handleClearOcrCache(true));
+      bindOcrCacheNoticeInteractions();
+      refreshOcrCacheStatus();
     });
 
     // =========================================================================

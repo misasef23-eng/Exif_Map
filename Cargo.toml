@@ -1,11 +1,12 @@
 [package]
 name = "exif_map"
-version = "0.7.2"
+version = "0.7.4"
 edition = "2021"
-description = "Rust local server + Web UI quản lý ảnh EXIF, OCR gốc hệ điều hành có cache, sửa/xóa sạch EXIF Whitelist, xóa metadata video lossless và che mờ video theo khung hình / X giây, bảo mật API cục bộ và xuất GeoJSON"
+description = "Rust local server + Web UI quản lý ảnh EXIF, OCR gốc hệ điều hành (cache RAM mặc định / tùy chọn lưu mã hóa AEAD), sửa/xóa sạch EXIF Whitelist, xóa metadata video lossless và che mờ video theo khung hình / X giây, bảo mật API cục bộ và xuất GeoJSON"
 
 [dependencies]
 axum = "0.8"
+chacha20poly1305 = "0.10"
 getrandom = "0.2"
 kamadak-exif = "0.6"
 little_exif = "0.6"
