@@ -7,6 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -100,53 +101,464 @@ pub fn write_metadata_copy(src_path: &Path, patch: &MetadataPatch) -> Result<Pat
     Ok(dst_path)
 }
 
-/// Kiểm tra hậu xử lý: đọc lại bản sao sạch bằng `kamadak-exif` (xác nhận 0 thẻ EXIF)
-/// và quét chữ ký XMP/IPTC (`http://ns.adobe.com/xap/`, `<x:xmpmeta`, `Photoshop 3.0`)
-/// đối với JPEG/PNG/WebP để đảm bảo không sót metadata ẩn.
-pub fn verify_no_exif(path: &Path) -> Result<(), String> {
-    let file =
-        File::open(path).map_err(|e| format!("Không thể mở bản sao sạch để kiểm tra EXIF: {e}"))?;
-    let mut reader = BufReader::new(file);
-    if let Ok(exif_data) = ExifReader::new().read_from_container(&mut reader) {
-        if let Some(first) = exif_data.fields().next() {
-            return Err(format!(
-                "Kiểm tra hậu xử lý thất bại: vẫn còn thẻ EXIF ({}) trong bản sao sạch.",
-                first.tag
-            ));
+static EXIFTOOL_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+static FFMPEG_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+static FFPROBE_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Tìm đường dẫn tuyệt đối của binary trong `PATH`, bỏ qua mọi thư mục tương đối (như `.`)
+/// để chống PATH hijacking khi chạy trong thư mục không tin cậy.
+fn resolve_executable_in_path_from(program: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let candidates = [
+                dir.join(program),
+                dir.join(format!("{program}.exe")),
+                dir.join(format!("{program}.cmd")),
+                dir.join(format!("{program}.bat")),
+            ];
+            for cand in candidates {
+                if is_executable_file(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let cand = dir.join(program);
+            if is_executable_file(&cand) {
+                return Some(cand);
+            }
         }
     }
+    None
+}
 
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    if matches!(
-        ext.as_str(),
-        "jpg" | "jpeg" | "png" | "webp" | "heic" | "heif" | "tif" | "tiff" | "avif"
-    ) {
-        let bytes = fs::read(path)
+fn resolve_verified_binary(program: &str, version_arg: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let bin = resolve_executable_in_path_from(program, &path_var)?;
+    let ok = Command::new(&bin)
+        .arg(version_arg)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if ok {
+        Some(bin)
+    } else {
+        None
+    }
+}
+
+fn exiftool_binary() -> Option<&'static Path> {
+    EXIFTOOL_BIN
+        .get_or_init(|| resolve_verified_binary("exiftool", "-ver"))
+        .as_deref()
+}
+
+fn ffmpeg_binary() -> Option<&'static Path> {
+    FFMPEG_BIN
+        .get_or_init(|| resolve_verified_binary("ffmpeg", "-version"))
+        .as_deref()
+}
+
+fn ffprobe_binary() -> Option<&'static Path> {
+    FFPROBE_BIN
+        .get_or_init(|| resolve_verified_binary("ffprobe", "-version"))
+        .as_deref()
+}
+
+fn exiftool_install_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "`brew install exiftool`"
+    } else if cfg!(target_os = "windows") {
+        "`winget install OliverBetz.ExifTool` (hoặc tải từ exiftool.org)"
+    } else {
+        "`sudo apt install libimage-exiftool-perl` (hoặc gói `exiftool` của Linux)"
+    }
+}
+
+/// Các thẻ cấu trúc bắt buộc để hiển thị đúng ảnh TIFF thuần (không chứa thông tin riêng tư).
+fn is_structural_tiff_tag(tag: exif::Tag) -> bool {
+    tag.0 == exif::Context::Tiff
+        && matches!(
+            tag.1,
+            0x00FE // NewSubfileType
+            | 0x00FF // SubfileType
+            | 0x0100 // ImageWidth
+            | 0x0101 // ImageLength
+            | 0x0102 // BitsPerSample
+            | 0x0103 // Compression
+            | 0x0106 // PhotometricInterpretation
+            | 0x0111 // StripOffsets
+            | 0x0112 // Orientation
+            | 0x0115 // SamplesPerPixel
+            | 0x0116 // RowsPerStrip
+            | 0x0117 // StripByteCounts
+            | 0x011A // XResolution
+            | 0x011B // YResolution
+            | 0x011C // PlanarConfiguration
+            | 0x0124 // T4Options
+            | 0x0125 // T6Options
+            | 0x0128 // ResolutionUnit
+            | 0x012D // TransferFunction
+            | 0x013D // Predictor
+            | 0x013E // WhitePoint
+            | 0x013F // PrimaryChromaticities
+            | 0x0140 // ColorMap
+            | 0x0142 // TileWidth
+            | 0x0143 // TileLength
+            | 0x0144 // TileOffsets
+            | 0x0145 // TileByteCounts
+            | 0x0152 // ExtraSamples
+            | 0x0153 // SampleFormat
+            | 0x0201 // JPEGInterchangeFormat
+            | 0x0202 // JPEGInterchangeFormatLength
+            | 0x0211 // YCbCrCoefficients
+            | 0x0212 // YCbCrSubSampling
+            | 0x0213 // YCbCrPositioning
+            | 0x0214 // ReferenceBlackWhite
+            | 0x8773 // InterColorProfile (ICC)
+        )
+}
+
+fn read_isobmff_box_header(file: &mut File, pos: u64, limit: u64) -> Result<(u64, u64, [u8; 4]), String> {
+    if limit.saturating_sub(pos) < 8 {
+        return Err("Cấu trúc hộp ISO-BMFF bị cắt cụt.".to_string());
+    }
+    file.seek(SeekFrom::Start(pos))
+        .map_err(|e| format!("Lỗi seek ISO-BMFF: {e}"))?;
+    let mut hdr = [0u8; 8];
+    file.read_exact(&mut hdr)
+        .map_err(|e| format!("Lỗi đọc header hộp ISO-BMFF: {e}"))?;
+    let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
+
+    let (payload_start, box_end) = match size32 {
+        0 => (pos + 8, limit),
+        1 => {
+            if limit.saturating_sub(pos) < 16 {
+                return Err("Hộp ISO-BMFF extended size bị cắt cụt.".to_string());
+            }
+            let mut ext = [0u8; 8];
+            file.read_exact(&mut ext)
+                .map_err(|e| format!("Lỗi đọc kích thước 64-bit ISO-BMFF: {e}"))?;
+            let size64 = u64::from_be_bytes(ext);
+            if size64 < 16 {
+                return Err("Kích thước hộp 64-bit ISO-BMFF không hợp lệ.".to_string());
+            }
+            let end = pos
+                .checked_add(size64)
+                .ok_or_else(|| "Tràn số kích thước hộp ISO-BMFF.".to_string())?;
+            (pos + 16, end)
+        }
+        2..=7 => return Err("Kích thước hộp ISO-BMFF nhỏ hơn 8 byte.".to_string()),
+        n => {
+            let end = pos
+                .checked_add(n as u64)
+                .ok_or_else(|| "Tràn số kích thước hộp ISO-BMFF.".to_string())?;
+            (pos + 8, end)
+        }
+    };
+
+    if box_end > limit || box_end < payload_start {
+        return Err("Hộp ISO-BMFF vượt quá biên tệp.".to_string());
+    }
+    Ok((payload_start, box_end, box_type))
+}
+
+fn is_isobmff_image_brand(brand: &[u8]) -> bool {
+    matches!(
+        brand,
+        b"avif"
+            | b"avis"
+            | b"heic"
+            | b"heix"
+            | b"hevc"
+            | b"hevx"
+            | b"heim"
+            | b"heis"
+            | b"hevm"
+            | b"hevs"
+            | b"mif1"
+            | b"msf1"
+    )
+}
+
+/// Kiểm tra trực tiếp cấu trúc ISO-BMFF cho ảnh AVIF/HEIC/HEIF (kể cả AVIF chỉ có brand `avif`/`avis`
+/// không có `mif1` mà `kamadak-exif` bỏ qua). Chạy streaming (bỏ qua `mdat` bằng `Seek`, RAM O(1)).
+fn verify_isobmff_image_no_exif(path: &Path) -> Result<(), String> {
+    let mut file = File::open(path)
+        .map_err(|e| format!("Không thể mở tệp ảnh ISO-BMFF để kiểm tra hậu xử lý: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Không thể đọc kích thước tệp ISO-BMFF: {e}"))?
+        .len();
+    if file_len < 12 {
+        return Err("Tệp ảnh HEIF/AVIF quá nhỏ hoặc bị hỏng.".to_string());
+    }
+
+    let mut pos = 0u64;
+    let mut saw_image_ftyp = false;
+    let mut box_count = 0usize;
+
+    while pos < file_len {
+        box_count += 1;
+        if box_count > 4096 {
+            return Err("Cấu trúc hộp ISO-BMFF có quá nhiều hộp bất thường.".to_string());
+        }
+        let (payload_start, box_end, box_type) = read_isobmff_box_header(&mut file, pos, file_len)?;
+        let payload_len = box_end - payload_start;
+
+        match &box_type {
+            b"ftyp" => {
+                if payload_len < 8 || payload_len > 4096 {
+                    return Err("Hộp ftyp của ảnh HEIF/AVIF không hợp lệ.".to_string());
+                }
+                let mut ftyp_data = vec![0u8; payload_len as usize];
+                file.seek(SeekFrom::Start(payload_start))
+                    .map_err(|e| format!("Lỗi seek ftyp: {e}"))?;
+                file.read_exact(&mut ftyp_data)
+                    .map_err(|e| format!("Lỗi đọc ftyp: {e}"))?;
+                if is_isobmff_image_brand(&ftyp_data[0..4]) {
+                    saw_image_ftyp = true;
+                }
+                for chunk in ftyp_data[8..].chunks_exact(4) {
+                    if is_isobmff_image_brand(chunk) {
+                        saw_image_ftyp = true;
+                    }
+                }
+            }
+            b"Exif" | b"uuid" => {
+                return Err(format!(
+                    "Kiểm tra hậu xử lý thất bại: vẫn còn hộp '{}' trong ảnh HEIF/AVIF.",
+                    String::from_utf8_lossy(&box_type)
+                ));
+            }
+            b"meta" => {
+                // `meta` là FullBox: 4 byte version + flags ngay sau header
+                if payload_len < 4 {
+                    return Err("Hộp meta trong ảnh HEIF/AVIF bị cắt cụt.".to_string());
+                }
+                let mut child_pos = payload_start + 4;
+                let mut child_count = 0usize;
+                while child_pos < box_end {
+                    child_count += 1;
+                    if child_count > 4096 {
+                        return Err("Hộp meta có quá nhiều hộp con bất thường.".to_string());
+                    }
+                    let (c_start, c_end, c_type) =
+                        read_isobmff_box_header(&mut file, child_pos, box_end)?;
+                    match &c_type {
+                        b"Exif" | b"uuid" => {
+                            return Err(format!(
+                                "Kiểm tra hậu xử lý thất bại: vẫn còn hộp metadata '{}' trong meta của HEIF/AVIF.",
+                                String::from_utf8_lossy(&c_type)
+                            ));
+                        }
+                        b"iinf" => {
+                            let iinf_len = c_end - c_start;
+                            if iinf_len < 6 {
+                                return Err("Hộp iinf trong ảnh HEIF/AVIF bị cắt cụt.".to_string());
+                            }
+                            let mut ver_hdr = [0u8; 4];
+                            file.seek(SeekFrom::Start(c_start))
+                                .map_err(|e| format!("Lỗi seek iinf: {e}"))?;
+                            file.read_exact(&mut ver_hdr)
+                                .map_err(|e| format!("Lỗi đọc header iinf: {e}"))?;
+                            let iinf_version = ver_hdr[0];
+                            let mut infe_pos = c_start + if iinf_version == 0 { 6 } else { 8 };
+                            if infe_pos > c_end {
+                                return Err("Hộp iinf trong ảnh HEIF/AVIF không hợp lệ.".to_string());
+                            }
+                            while infe_pos < c_end {
+                                let (in_start, in_end, in_type) =
+                                    read_isobmff_box_header(&mut file, infe_pos, c_end)?;
+                                if &in_type == b"infe" {
+                                    let in_len = (in_end - in_start).min(4096) as usize;
+                                    let mut infe_data = vec![0u8; in_len];
+                                    file.seek(SeekFrom::Start(in_start))
+                                        .map_err(|e| format!("Lỗi seek infe: {e}"))?;
+                                    file.read_exact(&mut infe_data)
+                                        .map_err(|e| format!("Lỗi đọc infe: {e}"))?;
+                                    if infe_data.len() >= 4 {
+                                        let infe_ver = infe_data[0];
+                                        if infe_ver >= 2 {
+                                            let type_off = if infe_ver == 2 { 8 } else { 10 };
+                                            if infe_data.len() >= type_off + 4 {
+                                                let item_type = &infe_data[type_off..type_off + 4];
+                                                if item_type == b"Exif" {
+                                                    return Err("Kiểm tra hậu xử lý thất bại: vẫn còn item EXIF trong hộp meta/iinf của ảnh HEIF/AVIF.".to_string());
+                                                }
+                                                if item_type == b"mime"
+                                                    && infe_data[type_off + 4..]
+                                                        .windows(b"application/rdf+xml".len())
+                                                        .any(|w| w == b"application/rdf+xml")
+                                                {
+                                                    return Err("Kiểm tra hậu xử lý thất bại: vẫn còn item XMP (application/rdf+xml) trong hộp meta/iinf của ảnh HEIF/AVIF.".to_string());
+                                                }
+                                            }
+                                        } else if infe_data.windows(4).any(|w| w == b"Exif")
+                                            || infe_data
+                                                .windows(b"application/rdf+xml".len())
+                                                .any(|w| w == b"application/rdf+xml")
+                                        {
+                                            return Err("Kiểm tra hậu xử lý thất bại: vẫn còn item EXIF/XMP trong hộp meta/iinf của ảnh HEIF/AVIF.".to_string());
+                                        }
+                                    }
+                                }
+                                infe_pos = in_end;
+                            }
+                        }
+                        _ => {}
+                    }
+                    child_pos = c_end;
+                }
+            }
+            _ => {}
+        }
+
+        pos = box_end;
+    }
+
+    if !saw_image_ftyp {
+        return Err("Kiểm tra hậu xử lý thất bại: không tìm thấy hộp ftyp ảnh HEIF/AVIF hợp lệ.".to_string());
+    }
+    Ok(())
+}
+
+/// Quét streaming theo cửa sổ trượt 64KB (tốn cố định ~64KB RAM kể cả với ảnh TIFF hàng trăm MB).
+fn scan_file_for_forbidden_signatures(path: &Path, forbidden: &[&[u8]]) -> Result<(), String> {
+    let mut file = File::open(path)
+        .map_err(|e| format!("Không thể mở bản sao sạch để kiểm tra XMP/IPTC: {e}"))?;
+    let max_sig_len = forbidden.iter().map(|s| s.len()).max().unwrap_or(0);
+    if max_sig_len == 0 {
+        return Ok(());
+    }
+    let overlap = max_sig_len.saturating_sub(1);
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let mut buf = vec![0u8; overlap + CHUNK_SIZE];
+    let mut carry = 0usize;
+
+    loop {
+        let n = file
+            .read(&mut buf[carry..carry + CHUNK_SIZE])
             .map_err(|e| format!("Không thể đọc bản sao sạch để kiểm tra XMP/IPTC: {e}"))?;
-        let forbidden: &[&[u8]] = &[
-            b"http://ns.adobe.com/xap/",
-            b"<x:xmpmeta",
-            b"Photoshop 3.0",
-        ];
+        if n == 0 {
+            break;
+        }
+        let valid = &buf[..carry + n];
         for sig in forbidden {
-            if bytes.windows(sig.len()).any(|win| win == *sig) {
+            if valid.windows(sig.len()).any(|win| win == *sig) {
                 return Err(format!(
                     "Kiểm tra hậu xử lý thất bại: vẫn còn dấu vết metadata '{}' trong bản sao sạch.",
                     String::from_utf8_lossy(sig)
                 ));
             }
         }
+        if valid.len() >= overlap && overlap > 0 {
+            let start = valid.len() - overlap;
+            buf.copy_within(start..valid.len(), 0);
+            carry = overlap;
+        } else {
+            carry = valid.len();
+        }
     }
     Ok(())
 }
 
-/// Thử gọi `exiftool -all= -overwrite_original` lên bản sao (nếu máy có cài exiftool).
+/// Kiểm tra hậu xử lý (fail-closed): đọc lại bản sao sạch bằng `kamadak-exif` (phân biệt `Error::NotFound`
+/// với lỗi parse/container hỏng), kiểm tra trực tiếp hộp `ftyp`/`meta`/`iinf` cho AVIF/HEIC/HEIF,
+/// kiểm tra thẻ phi cấu trúc cho TIFF, và quét streaming 64KB tìm chữ ký XMP/IPTC
+/// (`http://ns.adobe.com/xap/`, `<x:xmpmeta`, `Photoshop 3.0`) trên JPEG/PNG/WebP/HEIC/HEIF/TIFF/AVIF.
+pub fn verify_no_exif(path: &Path) -> Result<(), String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let file =
+        File::open(path).map_err(|e| format!("Không thể mở bản sao sạch để kiểm tra EXIF: {e}"))?;
+    let mut reader = BufReader::new(file);
+
+    match ExifReader::new().read_from_container(&mut reader) {
+        Ok(exif_data) => {
+            if matches!(ext.as_str(), "tif" | "tiff") {
+                for field in exif_data.fields() {
+                    if !is_structural_tiff_tag(field.tag) {
+                        return Err(format!(
+                            "Kiểm tra hậu xử lý thất bại: vẫn còn thẻ metadata TIFF/EXIF ({}) trong bản sao sạch.",
+                            field.tag
+                        ));
+                    }
+                }
+            } else if let Some(first) = exif_data.fields().next() {
+                return Err(format!(
+                    "Kiểm tra hậu xử lý thất bại: vẫn còn thẻ EXIF ({}) trong bản sao sạch.",
+                    first.tag
+                ));
+            }
+        }
+        Err(exif::Error::NotFound(_)) => {
+            // Container hợp lệ và không còn thẻ EXIF nào — tiếp tục kiểm tra các tầng sau
+        }
+        Err(exif_err) => {
+            if matches!(ext.as_str(), "avif" | "heic" | "heif") {
+                // AVIF không có brand `mif1` khiến kamadak-exif trả InvalidFormat -> kiểm tra trực tiếp ISO-BMFF
+                verify_isobmff_image_no_exif(path)?;
+            } else {
+                return Err(format!(
+                    "Kiểm tra hậu xử lý thất bại: không thể xác minh container ảnh sạch EXIF ({exif_err})."
+                ));
+            }
+        }
+    }
+
+    if matches!(ext.as_str(), "avif" | "heic" | "heif") {
+        verify_isobmff_image_no_exif(path)?;
+    }
+
+    if matches!(
+        ext.as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "heic" | "heif" | "tif" | "tiff" | "avif"
+    ) {
+        const FORBIDDEN_SIGS: &[&[u8]] = &[
+            b"http://ns.adobe.com/xap/",
+            b"<x:xmpmeta",
+            b"Photoshop 3.0",
+        ];
+        scan_file_for_forbidden_signatures(path, FORBIDDEN_SIGS)?;
+    }
+    Ok(())
+}
+
+/// Thử gọi `exiftool -all= -overwrite_original` lên bản sao (dùng đường dẫn tuyệt đối đã cache).
 fn try_strip_with_exiftool(dst_path: &Path) -> bool {
-    Command::new("exiftool")
+    let Some(bin) = exiftool_binary() else {
+        return false;
+    };
+    Command::new(bin)
         .args(["-all=", "-overwrite_original"])
         .arg(dst_path)
         .output()
@@ -244,16 +656,18 @@ pub fn strip_metadata_copy(
                 if let Err(err) = Metadata::new().write_to_file(&dst_path) {
                     let _ = fs::remove_file(&dst_path);
                     let ext_label = if ext.is_empty() { "này" } else { ext.as_str() };
+                    let hint = exiftool_install_hint();
                     return Err(format!(
-                        "Định dạng .{ext_label} chưa thể xóa EXIF lossless khi máy chưa cài exiftool (little_exif: {err}). Hãy cài `brew install exiftool` (macOS) để xóa sạch lossless, hoặc bật 'Xóa tuyệt đối (Re-encode)' trên Safari."
+                        "Định dạng .{ext_label} chưa thể xóa EXIF lossless khi máy chưa cài exiftool (little_exif: {err}). Hãy cài {hint} để xóa sạch lossless, hoặc bật 'Xóa tuyệt đối (Re-encode)'."
                     ));
                 }
+                let hint = exiftool_install_hint();
                 StripResult {
                     path: dst_path.clone(),
                     method: "little_exif".to_string(),
-                    warning: Some(
-                        "Máy chưa cài exiftool; đã dùng little_exif nên XMP/IPTC/MakerNote trên HEIC/TIFF/AVIF có thể chưa xóa hết. Với ảnh nhạy cảm, hãy bật 'Xóa tuyệt đối (Re-encode)' hoặc cài exiftool.".to_string(),
-                    ),
+                    warning: Some(format!(
+                        "Máy chưa cài exiftool; đã dùng little_exif nên một số thẻ ẩn trên HEIC/TIFF/AVIF có thể chưa xóa hết. Với ảnh nhạy cảm, hãy bật 'Xóa tuyệt đối (Re-encode)' hoặc cài {hint}."
+                    )),
                 }
             }
         }
@@ -754,19 +1168,11 @@ fn is_iso_bmff_ext(ext: &str) -> bool {
 }
 
 pub fn is_ffmpeg_available() -> bool {
-    Command::new("ffmpeg")
-        .arg("-version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    ffmpeg_binary().is_some()
 }
 
 pub fn is_exiftool_available() -> bool {
-    Command::new("exiftool")
-        .arg("-ver")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    exiftool_binary().is_some()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1214,7 +1620,10 @@ fn inspect_mp4_range<S: Read + Seek>(
 
 /// Bổ sung thẻ metadata chi tiết từ `ffprobe` (nếu có) cho mọi định dạng video (MP4/MOV/MKV/WebM/AVI).
 fn enrich_summary_with_ffprobe(path: &Path, summary: &mut VideoMetadataSummary) {
-    let Ok(output) = Command::new("ffprobe")
+    let Some(ffprobe_bin) = ffprobe_binary() else {
+        return;
+    };
+    let Ok(output) = Command::new(ffprobe_bin)
         .args([
             "-v",
             "quiet",
@@ -1360,8 +1769,8 @@ pub fn strip_video_metadata_copy(
     }
 
     // Tầng 1: Ưu tiên ffmpeg lossless remux (sạch nhất, hỗ trợ cả MP4/MOV/MKV/WebM/AVI và cắt track dữ liệu ẩn)
-    if is_ffmpeg_available() {
-        let mut cmd = Command::new("ffmpeg");
+    if let Some(ffmpeg_bin) = ffmpeg_binary() {
+        let mut cmd = Command::new(ffmpeg_bin);
         cmd.args(["-y", "-v", "error", "-i"])
             .arg(src_path)
             .args([
@@ -1479,7 +1888,10 @@ fn default_censor_block_size() -> u32 {
 
 /// Đọc kích thước hiển thị thực (đã tính xoay 90°/270° của video dọc iPhone/Android) bằng `ffprobe`.
 pub fn probe_video_dimensions(path: &Path) -> Result<(u32, u32), String> {
-    let output = Command::new("ffprobe")
+    let ffprobe_bin = ffprobe_binary().ok_or_else(|| {
+        "Không tìm thấy ffprobe trong PATH hệ thống. Hãy cài đặt ffmpeg để xử lý video.".to_string()
+    })?;
+    let output = Command::new(ffprobe_bin)
         .args([
             "-v",
             "quiet",
@@ -1809,7 +2221,10 @@ pub fn censor_video_copy(
         n += 1;
     }
 
-    let mut cmd = Command::new("ffmpeg");
+    let ffmpeg_bin = ffmpeg_binary().ok_or_else(|| {
+        "Không tìm thấy ffmpeg trong PATH hệ thống. Hãy cài đặt ffmpeg để xuất video che mờ.".to_string()
+    })?;
+    let mut cmd = Command::new(ffmpeg_bin);
     cmd.args(["-y", "-v", "error", "-i"])
         .arg(src_path)
         .args(["-filter_complex", &filter_complex, "-map", "[vout]", "-map", "0:a?"]);
@@ -2257,24 +2672,215 @@ mod tests {
         assert!(build_ffmpeg_censor_filtergraph(1280, 720, &bad).is_err());
     }
 
+    fn make_isobmff_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(size as usize);
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(box_type);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn make_minimal_tiff(with_gps_and_make: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        // Little-endian TIFF header: "II", magic 42, IFD0 offset = 8
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+
+        let count: u16 = if with_gps_and_make { 4 } else { 2 };
+        out.extend_from_slice(&count.to_le_bytes());
+
+        // Tag 0x0100 ImageWidth = 1 (LONG)
+        out.extend_from_slice(&0x0100u16.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+
+        // Tag 0x0101 ImageLength = 1 (LONG)
+        out.extend_from_slice(&0x0101u16.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+
+        if with_gps_and_make {
+            // Tag 0x010F Make = "ABC\0" (ASCII, 4 bytes inline)
+            out.extend_from_slice(&0x010Fu16.to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(b"ABC ");
+
+            // Tag 0x8825 GPSIFDPointer -> offset = 8 + 2 + 4*12 + 4 = 62
+            let gps_offset: u32 = 8 + 2 + 4 * 12 + 4;
+            out.extend_from_slice(&0x8825u16.to_le_bytes());
+            out.extend_from_slice(&4u16.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&gps_offset.to_le_bytes());
+        }
+
+        // Next IFD = 0
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        if with_gps_and_make {
+            // GPS IFD: 1 entry (GPSLatitudeRef = "N\0")
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0x0001u16.to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(b"N   ");
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+
+        out
+    }
+
+    fn make_minimal_avif(item_type: &[u8; 4], extra_payload: &[u8]) -> Vec<u8> {
+        let mut ftyp_payload = Vec::new();
+        ftyp_payload.extend_from_slice(b"avif"); // major brand (không có mif1!)
+        ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(b"avif");
+        let ftyp = make_isobmff_box(b"ftyp", &ftyp_payload);
+
+        // infe v2: version(1)=2, flags(3)=0, item_id(2)=1, item_protection(2)=0, item_type(4), item_name/mime
+        let mut infe_payload = vec![2, 0, 0, 0, 0, 1, 0, 0];
+        infe_payload.extend_from_slice(item_type);
+        infe_payload.extend_from_slice(extra_payload);
+        let infe = make_isobmff_box(b"infe", &infe_payload);
+
+        // iinf v0: version(1)=0, flags(3)=0, entry_count(2)=1, infe
+        let mut iinf_payload = vec![0, 0, 0, 0, 0, 1];
+        iinf_payload.extend_from_slice(&infe);
+        let iinf = make_isobmff_box(b"iinf", &iinf_payload);
+
+        // meta FullBox: version(1)=0, flags(3)=0, iinf
+        let mut meta_payload = vec![0, 0, 0, 0];
+        meta_payload.extend_from_slice(&iinf);
+        let meta = make_isobmff_box(b"meta", &meta_payload);
+
+        let mdat = make_isobmff_box(b"mdat", &[0x11, 0x22, 0x33, 0x44]);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&ftyp);
+        out.extend_from_slice(&meta);
+        out.extend_from_slice(&mdat);
+        out
+    }
+
     #[test]
-    fn test_verify_no_exif_checks_xmp_iptc_on_heic_tiff_avif() {
-        let dir = std::env::temp_dir().join(format!("exif_map_verify_heic_{}", std::process::id()));
+    fn test_verify_no_exif_fail_closed_on_corrupt_files() {
+        let dir = std::env::temp_dir().join(format!("exif_map_fail_closed_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
 
-        for ext in ["heic", "heif", "tiff", "avif"] {
-            let dirty = dir.join(format!("dirty.{ext}"));
-            fs::write(&dirty, b"FAKEHEADER<x:xmpmeta>secret-gps</x:xmpmeta>").unwrap();
-            let err = verify_no_exif(&dirty).expect_err("Phải từ chối file còn XMP");
-            assert!(err.contains("<x:xmpmeta"), "Thông báo lỗi phải chỉ rõ XMP: {err}");
-
-            let clean = dir.join(format!("clean.{ext}"));
-            fs::write(&clean, b"FAKEHEADER_CLEAN_BYTES_ONLY").unwrap();
+        for ext in ["jpg", "png", "tiff", "heic", "avif"] {
+            let corrupt = dir.join(format!("corrupt.{ext}"));
+            fs::write(&corrupt, b"NOT_A_VALID_IMAGE_CONTAINER_12345").unwrap();
             assert!(
-                verify_no_exif(&clean).is_ok(),
-                "File .{ext} không có EXIF/XMP/IPTC phải qua kiểm tra"
+                verify_no_exif(&corrupt).is_err(),
+                "verify_no_exif phải fail-closed khi file .{ext} hỏng hoặc không parse được"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_verify_no_exif_tiff_with_gps_fails_and_structural_tiff_passes() {
+        let dir = std::env::temp_dir().join(format!("exif_map_tiff_verify_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        let dirty_tiff = dir.join("gps.tiff");
+        fs::write(&dirty_tiff, make_minimal_tiff(true)).unwrap();
+        let err = verify_no_exif(&dirty_tiff).expect_err("TIFF còn Make/GPS phải bị chặn");
+        assert!(err.contains("TIFF/EXIF"), "Lỗi phải chỉ rõ thẻ TIFF/EXIF: {err}");
+
+        let clean_tiff = dir.join("clean.tiff");
+        fs::write(&clean_tiff, make_minimal_tiff(false)).unwrap();
+        assert!(
+            verify_no_exif(&clean_tiff).is_ok(),
+            "TIFF chỉ chứa thẻ cấu trúc (ImageWidth/ImageLength) phải qua kiểm tra"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_verify_no_exif_avif_without_mif1_catches_exif_and_xmp_items() {
+        let dir = std::env::temp_dir().join(format!("exif_map_avif_verify_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        let avif_with_exif = dir.join("with_exif.avif");
+        fs::write(&avif_with_exif, make_minimal_avif(b"Exif", b"Exif ")).unwrap();
+        let err = verify_no_exif(&avif_with_exif)
+            .expect_err("AVIF không có brand mif1 nhưng còn item Exif phải bị chặn");
+        assert!(err.contains("EXIF"), "Lỗi phải chỉ rõ item EXIF: {err}");
+
+        let avif_with_xmp = dir.join("with_xmp.avif");
+        fs::write(
+            &avif_with_xmp,
+            make_minimal_avif(b"mime", b"xmp application/rdf+xml "),
+        )
+        .unwrap();
+        let err_xmp = verify_no_exif(&avif_with_xmp)
+            .expect_err("AVIF còn item mime application/rdf+xml phải bị chặn");
+        assert!(err_xmp.contains("XMP"), "Lỗi phải chỉ rõ item XMP: {err_xmp}");
+
+        let clean_avif = dir.join("clean.avif");
+        fs::write(&clean_avif, make_minimal_avif(b"av01", b"Image ")).unwrap();
+        assert!(
+            verify_no_exif(&clean_avif).is_ok(),
+            "AVIF sạch (chỉ có item av01, không có Exif/XMP/uuid) phải qua kiểm tra"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_streaming_signature_scan_catches_64kb_boundary_crossing() {
+        let dir = std::env::temp_dir().join(format!("exif_map_stream_scan_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        // Tạo ảnh TIFF hợp lệ về cấu trúc, nối padding để chữ ký `<x:xmpmeta` nằm vắt ngang mốc 65536 byte
+        let mut data = make_minimal_tiff(false);
+        let boundary_pos = 64 * 1024 - 4;
+        data.resize(boundary_pos, 0x20);
+        data.extend_from_slice(b"<x:xmpmeta>gps-leak</x:xmpmeta>");
+        data.extend_from_slice(&vec![0x20; 1024]);
+
+        let tiff_path = dir.join("boundary.tiff");
+        fs::write(&tiff_path, &data).unwrap();
+        let err = verify_no_exif(&tiff_path)
+            .expect_err("Bộ quét streaming 64KB phải bắt được chữ ký XMP nằm vắt ngang ranh giới chunk");
+        assert!(err.contains("<x:xmpmeta"), "Lỗi phải chỉ rõ chữ ký XMP: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_executable_ignores_relative_path_entries() {
+        let dir = std::env::temp_dir().join(format!("exif_map_path_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let fake_bin = dir.join("exif_map_dummy_tool");
+        fs::write(&fake_bin, b"#!/bin/sh
+exit 0
+").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&fake_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_bin, perms).unwrap();
+        }
+
+        // PATH chỉ gồm thư mục tương đối -> phải bị từ chối hoàn toàn
+        let rel_only = std::env::join_paths([Path::new("."), Path::new("relative/bin")]).unwrap();
+        assert!(resolve_executable_in_path_from("exif_map_dummy_tool", &rel_only).is_none());
+
+        // PATH có `.` đứng trước thư mục tuyệt đối -> phải bỏ qua `.` và lấy đúng đường dẫn tuyệt đối
+        let mixed = std::env::join_paths([Path::new("."), dir.as_path()]).unwrap();
+        let resolved = resolve_executable_in_path_from("exif_map_dummy_tool", &mixed)
+            .expect("Phải tìm được binary trong thư mục tuyệt đối");
+        assert!(resolved.is_absolute());
+        assert_eq!(resolved, fake_bin);
 
         let _ = fs::remove_dir_all(&dir);
     }

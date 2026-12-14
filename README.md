@@ -29,6 +29,11 @@
 * **Đặt tên tệp tùy chỉnh, Copy ảnh kèm EXIF & Che mờ Pixel (Mosaic):** Đặt tên tệp tùy ý trước khi tải/lưu bản sao, sao chép tệp ảnh giữ nguyên 100% EXIF vào clipboard hệ điều hành (macOS/Windows/Linux) và vẽ hiệu ứng che mờ ô vuông (cọ tự do hoặc khung chữ nhật, chỉnh kích thước ô pixel, hoàn tác, tùy chọn giữ/xóa EXIF).
 * **Xuất chuẩn GeoJSON (RFC 7946):** Xem trước mã JSON, sao chép nhanh hoặc tải tệp `exif_map.geojson` theo đúng thứ tự tọa độ `[kinh_độ, vĩ_độ]` (kèm `độ_cao` và `ocr_text` nếu có).
 
+## Lưu ý đóng gói & biên dịch (v0.7.2)
+
+* Tên package trong `Cargo.toml` đã chuẩn hóa theo quy ước Rust thành `exif_map`, nên file biên dịch bản release sẽ là `target/release/exif_map` (thay vì `Exif_Map`).
+* Khi đẩy dự án lên Git, nên chạy `cargo test` để tạo `Cargo.lock` và **commit luôn `Cargo.lock`** để đảm bảo build tái lập.
+
 ## Yêu cầu hệ thống
 
 * **Rust & Cargo:** Phiên bản `1.75` trở lên (yêu cầu của `axum 0.8`).
@@ -43,7 +48,7 @@
 
 ```text
 Exif_Map/
-├── Cargo.toml        # Khai báo package exif_map (v0.7.1) và các crate phụ thuộc
+├── Cargo.toml        # Khai báo package exif_map (v0.7.2, binary release: target/release/exif_map) và các crate phụ thuộc
 ├── README.md         # Tài liệu hướng dẫn chi tiết
 ├── assets/
 │   ├── demo.jpg              # Ảnh minh họa giao diện bản đồ tổng quan Exif_Map
@@ -98,7 +103,7 @@ cargo test
 | Method | Endpoint | Mô tả |
 | :--- | :--- | :--- |
 | `GET` | `/` | Trả về giao diện Web UI (`web/index.html`). |
-| `POST` | `/api/scan` | Nhận JSON `{ "folder": "/duong/dan" }`, quét EXIF chỉ đọc và nạp sẵn kết quả OCR từ cache nếu có. |
+| `POST` | `/api/scan` | Nhận JSON `{ "folder": "/duong/dan" }`, quét EXIF (không sửa file gốc), nạp OCR từ cache và trả header `X-Exif-Map-Exiftool`. |
 | `POST` | `/api/ocr/start` | Khởi chạy tác vụ nền quét OCR hệ điều hành cho toàn bộ ảnh chưa có trong cache và tự lưu `.exif_map_ocr_cache.json`. |
 | `GET` | `/api/ocr/status` | Trả về tiến độ quét OCR (`done`, `total`, `fromCache`, `errors`) kèm danh sách ảnh đã cập nhật `ocrText`. |
 | `GET` | `/api/search?q=...` | Tìm kiếm ảnh theo tên, máy ảnh hoặc chữ OCR (hỗ trợ tiếng Việt không dấu). |
@@ -111,7 +116,7 @@ cargo test
 | `POST` | `/api/photo/{id}/copy-clipboard` | Sao chép trực tiếp tệp ảnh (giữ nguyên 100% EXIF/GPS) vào clipboard hệ điều hành để dán nhanh bằng `Cmd+V` / `Ctrl+V`. |
 | `POST` | `/api/clipboard/copy-file?filename=...` | Nhận bytes ảnh nguyên bản từ trình duyệt và sao chép tệp vào clipboard hệ điều hành giữ nguyên 100% metadata. |
 | `GET` | `/api/geojson` | Xuất toàn bộ ảnh có GPS trong phiên dưới dạng GeoJSON `FeatureCollection`. |
-| `POST` | `/api/video/inspect` | Nhận JSON `{ "path": "/duong/dan/clip.mov" }`, soi nhanh GPS, ngày quay, hộp metadata và track ẩn của video (chỉ đọc). |
+| `POST` | `/api/video/inspect` | Nhận JSON `{ "path": "/duong/dan/clip.mov" }`, soi nhanh GPS, ngày quay, hộp metadata và track ẩn của video (không sửa file gốc). |
 | `POST` | `/api/video/censor` | Nhận JSON `{ "path", "regions", "stripMetadata", "customName" }`, dựng bộ lọc FFmpeg che mờ (Mosaic/Che đặc/Mờ mịn + nội suy Keyframe) xuất bản sao MP4 vào `exif_map_edited/` (giữ nguyên video gốc). |
 | `POST` | `/api/video/strip` | Nhận JSON `{ "path": "/duong/dan", "customName": "..." }`, xóa sạch metadata cho 1 video hoặc cả thư mục video (ưu tiên `ffmpeg` lossless, fallback thuần Rust MP4/MOV) và lưu bản sao vào `exif_map_clean/`. |
 | `GET` | `/api/video/{id}/download?filename=...` | Tải bản sao video sạch về máy. |

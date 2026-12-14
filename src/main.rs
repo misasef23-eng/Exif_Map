@@ -461,46 +461,59 @@ async fn api_scan_folder(
             .into_response();
     }
 
-    let canonical = match fs::canonicalize(raw) {
-        Ok(p) => p,
-        Err(_) => {
+    let raw_owned = raw.to_string();
+    let scan_task = tokio::task::spawn_blocking(move || -> Result<(Vec<IndexedPhoto>, bool), String> {
+        let canonical = fs::canonicalize(&raw_owned)
+            .map_err(|_| "Không tìm thấy đường dẫn thư mục hoặc tệp ảnh.".to_string())?;
+
+        if !canonical.is_dir() && !(canonical.is_file() && is_supported_image(&canonical)) {
+            return Err("Đường dẫn phải là thư mục hoặc tệp ảnh hợp lệ.".to_string());
+        }
+
+        let cache = OcrCache::load(Path::new(OCR_CACHE_FILE));
+        let paths = collect_image_paths(&canonical);
+        let mut indexed = Vec::with_capacity(paths.len());
+
+        for (idx, path) in paths.into_iter().enumerate() {
+            let id = format!("local-{idx}");
+            let mut record = read_photo_record(&id, &path);
+            if let Some(cached_text) = cache.get_valid(&path) {
+                record.ocr_text = if cached_text.is_empty() {
+                    None
+                } else {
+                    Some(cached_text)
+                };
+                record.ocr_status = "cached".to_string();
+            }
+            indexed.push(IndexedPhoto {
+                id,
+                disk_path: path,
+                record,
+            });
+        }
+
+        let exiftool_ok = is_exiftool_available();
+        Ok((indexed, exiftool_ok))
+    })
+    .await;
+
+    let (indexed, exiftool_ok) = match scan_task {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "Không tìm thấy đường dẫn thư mục hoặc tệp ảnh." })),
+                Json(serde_json::json!({ "error": err })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Lỗi tác vụ nền khi quét thư mục." })),
             )
                 .into_response();
         }
     };
-
-    if !canonical.is_dir() && !(canonical.is_file() && is_supported_image(&canonical)) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "Đường dẫn phải là thư mục hoặc tệp ảnh hợp lệ." })),
-        )
-            .into_response();
-    }
-
-    let cache = OcrCache::load(Path::new(OCR_CACHE_FILE));
-    let paths = collect_image_paths(&canonical);
-    let mut indexed = Vec::with_capacity(paths.len());
-
-    for (idx, path) in paths.into_iter().enumerate() {
-        let id = format!("local-{idx}");
-        let mut record = read_photo_record(&id, &path);
-        if let Some(cached_text) = cache.get_valid(&path) {
-            record.ocr_text = if cached_text.is_empty() {
-                None
-            } else {
-                Some(cached_text)
-            };
-            record.ocr_status = "cached".to_string();
-        }
-        indexed.push(IndexedPhoto {
-            id,
-            disk_path: path,
-            record,
-        });
-    }
 
     let records: Vec<PhotoRecord> = indexed.iter().map(|p| p.record.clone()).collect();
     if let Ok(mut guard) = state.photos.write() {
@@ -517,11 +530,7 @@ async fn api_scan_folder(
         };
     }
 
-    let has_exiftool = if is_exiftool_available() {
-        "true"
-    } else {
-        "false"
-    };
+    let has_exiftool = if exiftool_ok { "true" } else { "false" };
     (
         [(
             HeaderName::from_static("x-exif-map-exiftool"),
@@ -1282,19 +1291,33 @@ async fn api_strip_metadata_copy(
             .into_response();
     };
 
-    let result = match strip_metadata_copy(&src_path, params.filename.as_deref()) {
-        Ok(r) => r,
-        Err(err) => {
+    let custom_name = params.filename;
+    let new_id = next_unique_id("clean");
+    let new_id_for_work = new_id.clone();
+    let work = tokio::task::spawn_blocking(move || {
+        let result = strip_metadata_copy(&src_path, custom_name.as_deref())?;
+        let record = read_photo_record(&new_id_for_work, &result.path);
+        Ok::<_, String>((result, record))
+    })
+    .await;
+
+    let (result, record) = match work {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": err })),
             )
                 .into_response();
         }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Lỗi tác vụ nền khi xóa EXIF ảnh." })),
+            )
+                .into_response();
+        }
     };
-
-    let new_id = next_unique_id("clean");
-    let record = read_photo_record(&new_id, &result.path);
     let saved_path = result.path.to_string_lossy().into_owned();
     let download_url = format!("/api/photo/{new_id}/download");
 
@@ -1343,48 +1366,64 @@ async fn api_strip_metadata_batch(
         })
         .unwrap_or_default();
 
-    let mut items = Vec::new();
-    let mut errors = Vec::new();
-    let mut new_indexed = Vec::new();
+    let work = tokio::task::spawn_blocking(move || {
+        let mut items = Vec::new();
+        let mut errors = Vec::new();
+        let mut new_indexed = Vec::new();
 
-    for (source_id, path_opt) in targets {
-        let Some(src_path) = path_opt else {
-            errors.push(StripBatchError {
-                source_id,
-                error: "Không tìm thấy ảnh trong phiên hiện tại.".to_string(),
-            });
-            continue;
-        };
-
-        match strip_metadata_copy(&src_path, None) {
-            Ok(result) => {
-                let new_id = next_unique_id("clean");
-                let record = read_photo_record(&new_id, &result.path);
-                let saved_path = result.path.to_string_lossy().into_owned();
-                let download_url = format!("/api/photo/{new_id}/download");
-
-                new_indexed.push(IndexedPhoto {
-                    id: new_id,
-                    disk_path: result.path,
-                    record: record.clone(),
-                });
-                items.push(StripBatchItem {
-                    source_id,
-                    saved_path,
-                    download_url,
-                    photo: record,
-                    method: result.method,
-                    warning: result.warning,
-                });
-            }
-            Err(err) => {
+        for (source_id, path_opt) in targets {
+            let Some(src_path) = path_opt else {
                 errors.push(StripBatchError {
                     source_id,
-                    error: err,
+                    error: "Không tìm thấy ảnh trong phiên hiện tại.".to_string(),
                 });
+                continue;
+            };
+
+            match strip_metadata_copy(&src_path, None) {
+                Ok(result) => {
+                    let new_id = next_unique_id("clean");
+                    let record = read_photo_record(&new_id, &result.path);
+                    let saved_path = result.path.to_string_lossy().into_owned();
+                    let download_url = format!("/api/photo/{new_id}/download");
+
+                    new_indexed.push(IndexedPhoto {
+                        id: new_id,
+                        disk_path: result.path,
+                        record: record.clone(),
+                    });
+                    items.push(StripBatchItem {
+                        source_id,
+                        saved_path,
+                        download_url,
+                        photo: record,
+                        method: result.method,
+                        warning: result.warning,
+                    });
+                }
+                Err(err) => {
+                    errors.push(StripBatchError {
+                        source_id,
+                        error: err,
+                    });
+                }
             }
         }
-    }
+
+        (items, errors, new_indexed)
+    })
+    .await;
+
+    let (items, errors, new_indexed) = match work {
+        Ok(res) => res,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Lỗi tác vụ nền khi xóa EXIF hàng loạt." })),
+            )
+                .into_response();
+        }
+    };
 
     if !new_indexed.is_empty() {
         if let Ok(mut guard) = state.photos.write() {

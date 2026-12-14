@@ -397,7 +397,7 @@
         <i data-lucide="map-pin-plus" class="w-7 h-7"></i>
       </div>
       <p class="text-base font-bold text-slate-900">Thả ảnh hoặc thư mục vào bản đồ</p>
-      <p class="text-xs text-slate-600 mt-1">Đọc EXIF &amp; ghim tọa độ GPS tự động theo chế độ chỉ đọc</p>
+      <p class="text-xs text-slate-600 mt-1">Đọc EXIF &amp; ghim tọa độ GPS tự động — không sửa file gốc</p>
     </div>
   </div>
 
@@ -2633,9 +2633,12 @@
       if (isServer && state.serverHasExiftool === true) {
         el.className = 'text-[11px] leading-snug rounded-xl px-2.5 py-2 border bg-emerald-50 border-emerald-200 text-emerald-800';
         el.textContent = 'Ảnh HEIC/TIFF/AVIF: Máy đã cài exiftool — hỗ trợ xóa lossless sạch EXIF/XMP/IPTC (hoặc giữ bật Re-encode để xuất JPG thuần).';
-      } else if (isServer) {
+      } else if (isServer && state.serverHasExiftool === false) {
         el.className = 'text-[11px] leading-snug rounded-xl px-2.5 py-2 border bg-amber-50 border-amber-200 text-amber-800';
-        el.textContent = 'Ảnh iPhone HEIC / TIFF / AVIF: Máy chưa cài exiftool nên xóa lossless có thể không hỗ trợ hoặc còn XMP/IPTC. Khuyên cài "brew install exiftool" hoặc bật Re-encode (mở bằng Safari với ảnh HEIC).';
+        el.textContent = 'Ảnh iPhone HEIC / TIFF / AVIF: Máy chưa cài exiftool nên xóa lossless có thể không hỗ trợ hoặc bị chặn bởi hậu kiểm. Khuyên cài exiftool hoặc bật Re-encode (mở bằng Safari với ảnh HEIC).';
+      } else if (isServer) {
+        el.className = 'text-[11px] leading-snug rounded-xl px-2.5 py-2 border bg-slate-50 border-slate-200 text-slate-700';
+        el.textContent = 'Ảnh HEIC/TIFF/AVIF: Chưa kiểm tra trạng thái exiftool trên máy chủ. Nếu xóa lossless báo lỗi, hãy cài exiftool hoặc bật Re-encode.';
       } else {
         el.className = 'text-[11px] leading-snug rounded-xl px-2.5 py-2 border bg-amber-50 border-amber-200 text-amber-800';
         el.textContent = 'Ảnh HEIC/TIFF/AVIF trên trình duyệt sẽ tự Re-encode sang JPG sạch 100% metadata. Lưu ý: Chrome/Firefox không đọc trực tiếp HEIC — hãy mở bằng Safari hoặc chạy Rust server + cài "brew install exiftool".';
@@ -2809,7 +2812,15 @@
       const modeDesc = forceReencode
         ? 'Xóa tuyệt đối (Re-encode pixel sạch 100%)'
         : 'Xóa lossless (ưu tiên exiftool nếu có)';
-      if (!window.confirm(`${modeDesc} cho ${targets.length} ảnh ${scopeText}?\nẢnh gốc luôn được giữ nguyên 100%, không bị ghi đè.`)) {
+
+      const unstrippedSpecialCount = !forceReencode && state.serverHasExiftool === false
+        ? targets.filter((p) => isRustServerPhoto(p) && isExiftoolPreferredFormat(p.filename)).length
+        : 0;
+      const specialWarn = unstrippedSpecialCount > 0
+        ? `\n\n⚠️ Lưu ý: Máy chưa cài exiftool nên ${unstrippedSpecialCount}/${targets.length} ảnh HEIC/TIFF/AVIF nhiều khả năng sẽ báo lỗi khi xóa lossless. Khuyên hủy để bật "Xóa tuyệt đối (Re-encode)" hoặc cài exiftool trước.`
+        : '';
+
+      if (!window.confirm(`${modeDesc} cho ${targets.length} ảnh ${scopeText}?\nẢnh gốc luôn được giữ nguyên 100%, không bị ghi đè.${specialWarn}`)) {
         return;
       }
 
