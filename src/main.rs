@@ -4,7 +4,7 @@ mod writer;
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State},
-    http::{header, HeaderValue, Method, StatusCode},
+    http::{header, HeaderName, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -13,9 +13,9 @@ use axum::{
 use exif::{Exif, In, Rational, Reader, Tag, Value};
 use ocr::{normalize_vi, OcrCache};
 use writer::{
-    censor_video_copy, copy_file_to_clipboard, inspect_video_metadata, is_supported_video,
-    strip_metadata_copy, strip_video_metadata_copy, write_metadata_copy, MetadataPatch,
-    VideoCensorRegion, VideoMetadataSummary,
+    censor_video_copy, copy_file_to_clipboard, inspect_video_metadata, is_exiftool_available,
+    is_supported_video, strip_metadata_copy, strip_video_metadata_copy, write_metadata_copy,
+    MetadataPatch, VideoCensorRegion, VideoMetadataSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -354,7 +354,7 @@ async fn main() {
 
     if args.len() >= 2 && args[1] != "--serve" && args[1] != "-s" {
         if args[1] == "-h" || args[1] == "--help" {
-            eprintln!("Exif_Map — Quản lý ảnh EXIF, OCR gốc hệ điều hành & xuất GeoJSON (chỉ đọc)");
+            eprintln!("Exif_Map — Quản lý ảnh EXIF, OCR gốc hệ điều hành, xóa/che mờ bản sao & xuất GeoJSON (không sửa file gốc)");
             eprintln!("  Chế độ Web UI: {} [--serve [port]]", args[0]);
             eprintln!(
                 "  Chế độ CLI:    {} <file_hoac_thu_muc> [output.geojson] [--ocr \"tu khoa\"]",
@@ -377,7 +377,7 @@ async fn main() {
         .await
         .expect("Không thể mở cổng local server");
 
-    eprintln!("Exif_Map Web UI (EXIF + OCR chỉ đọc) đang chạy tại: http://{addr}");
+    eprintln!("Exif_Map Web UI (không sửa file gốc) đang chạy tại: http://{addr}");
     eprintln!("Cache OCR lưu tại: {OCR_CACHE_FILE}");
     eprintln!("Nhấn Ctrl+C để dừng server.");
 
@@ -517,7 +517,19 @@ async fn api_scan_folder(
         };
     }
 
-    Json(records).into_response()
+    let has_exiftool = if is_exiftool_available() {
+        "true"
+    } else {
+        "false"
+    };
+    (
+        [(
+            HeaderName::from_static("x-exif-map-exiftool"),
+            HeaderValue::from_static(has_exiftool),
+        )],
+        Json(records),
+    )
+        .into_response()
 }
 
 

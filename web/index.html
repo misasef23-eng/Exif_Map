@@ -173,8 +173,8 @@
       <div class="pr-1">
         <div class="flex items-center gap-1.5">
           <h1 class="text-sm font-bold tracking-tight text-slate-900 leading-none">Exif_Map</h1>
-          <span class="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-emerald-100/90 text-emerald-800">
-            <i data-lucide="shield-check" class="w-2.5 h-2.5"></i> Chỉ đọc
+          <span title="Mọi thao tác sửa, xóa EXIF hay che mờ đều xuất thành bản sao mới — không bao giờ ghi đè tệp gốc" class="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-emerald-100/90 text-emerald-800">
+            <i data-lucide="shield-check" class="w-2.5 h-2.5"></i> Không sửa file gốc
           </span>
         </div>
         <p id="mapStatusText" class="text-[11px] text-slate-600 mt-0.5 leading-none">Đang hiển thị 0 điểm GPS</p>
@@ -469,6 +469,7 @@
                 <button id="btnDetailStripExif" type="button" title="Xuất bản sao sạch không còn EXIF/GPS (giữ nguyên 100% ảnh gốc)" class="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 transition">
                   <i data-lucide="eraser" class="w-4 h-4"></i> Xóa sạch EXIF (xuất bản sao sạch)
                 </button>
+                <p id="detailFormatStripNotice" class="hidden text-[11px] leading-snug rounded-xl px-2.5 py-2 border"></p>
               </div>
             </div>
           </div>
@@ -1068,7 +1069,8 @@
       viewMode: 'grid',
       basemap: 'topo',
       showRoute: false,
-      mapPickMode: false
+      mapPickMode: false,
+      serverHasExiftool: null
     };
 
     let map = null;
@@ -1840,6 +1842,7 @@
       document.getElementById('detailCustomFilename').value = stem;
       document.getElementById('editOutputName').value = `${stem}_exif`;
       document.getElementById('mosaicOutputName').value = `${stem}_mosaic`;
+      updateDetailFormatStripNotice(p);
       resetMosaicState();
       setDetailMode('view');
 
@@ -2371,6 +2374,10 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ folder })
         });
+        const exiftoolHdr = res.headers.get('X-Exif-Map-Exiftool');
+        if (exiftoolHdr !== null) {
+          state.serverHasExiftool = exiftoolHdr === 'true';
+        }
         const data = await res.json();
         if (!res.ok) {
           showToast(data.error || 'Không thể quét thư mục.');
@@ -2609,11 +2616,43 @@
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
+    function isExiftoolPreferredFormat(filename) {
+      return /\.(heic|heif|tiff?|avif)$/i.test(filename || '');
+    }
+
+    function updateDetailFormatStripNotice(photo) {
+      const el = document.getElementById('detailFormatStripNotice');
+      if (!el) return;
+      if (!photo || !isExiftoolPreferredFormat(photo.filename)) {
+        el.classList.add('hidden');
+        el.textContent = '';
+        return;
+      }
+      el.classList.remove('hidden');
+      const isServer = isRustServerPhoto(photo);
+      if (isServer && state.serverHasExiftool === true) {
+        el.className = 'text-[11px] leading-snug rounded-xl px-2.5 py-2 border bg-emerald-50 border-emerald-200 text-emerald-800';
+        el.textContent = 'Ảnh HEIC/TIFF/AVIF: Máy đã cài exiftool — hỗ trợ xóa lossless sạch EXIF/XMP/IPTC (hoặc giữ bật Re-encode để xuất JPG thuần).';
+      } else if (isServer) {
+        el.className = 'text-[11px] leading-snug rounded-xl px-2.5 py-2 border bg-amber-50 border-amber-200 text-amber-800';
+        el.textContent = 'Ảnh iPhone HEIC / TIFF / AVIF: Máy chưa cài exiftool nên xóa lossless có thể không hỗ trợ hoặc còn XMP/IPTC. Khuyên cài "brew install exiftool" hoặc bật Re-encode (mở bằng Safari với ảnh HEIC).';
+      } else {
+        el.className = 'text-[11px] leading-snug rounded-xl px-2.5 py-2 border bg-amber-50 border-amber-200 text-amber-800';
+        el.textContent = 'Ảnh HEIC/TIFF/AVIF trên trình duyệt sẽ tự Re-encode sang JPG sạch 100% metadata. Lưu ý: Chrome/Firefox không đọc trực tiếp HEIC — hãy mở bằng Safari hoặc chạy Rust server + cài "brew install exiftool".';
+      }
+    }
+
     async function reencodeCleanPhotoClientSide(orig, customName = '') {
       const img = new Image();
       await new Promise((resolve, reject) => {
         img.onload = resolve;
-        img.onerror = reject;
+        img.onerror = () => {
+          if (isExiftoolPreferredFormat(orig.filename)) {
+            reject(new Error('Trình duyệt hiện tại không giải mã được định dạng HEIC/TIFF/AVIF để Re-encode. Hãy mở bằng Safari (macOS) hoặc cài "brew install exiftool" và bỏ tích Re-encode trên Rust server.'));
+          } else {
+            reject(new Error('Không thể giải mã tệp ảnh này trên trình duyệt.'));
+          }
+        };
         img.src = orig.thumbUrl;
       });
       const canvas = document.createElement('canvas');
@@ -2750,8 +2789,8 @@
         renderAll(false);
         openDetailModal(cleanPhoto.id);
         showToast(`Đã tải xuống bản sao sạch ${cleanPhoto.filename} (giữ nguyên ảnh gốc).`);
-      } catch (_err) {
-        showToast('Không thể xuất bản sao sạch EXIF cho ảnh này.');
+      } catch (err) {
+        showToast((err && err.message) ? err.message : 'Không thể xuất bản sao sạch EXIF cho ảnh này.', 6500);
       } finally {
         btn.disabled = false;
         btn.classList.remove('opacity-60');

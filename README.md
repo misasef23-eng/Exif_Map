@@ -1,6 +1,6 @@
 # Exif_Map
 
-Ứng dụng **Rust local server ([`axum`](https://docs.rs/axum/latest/axum/)) + Web UI bản đồ tràn viền** giúp quản lý thư viện ảnh EXIF theo chế độ **chỉ đọc**, nhận diện chữ trong ảnh bằng **OCR gốc của hệ điều hành (có cache)**, tự động gom cụm ảnh theo tọa độ GPS kiểu Apple Photos và xuất dữ liệu **GeoJSON (RFC 7946)**.
+Ứng dụng **Rust local server ([`axum`](https://docs.rs/axum/latest/axum/)) + Web UI bản đồ tràn viền** giúp quản lý thư viện ảnh EXIF & video theo nguyên tắc **không sửa file gốc** (mọi bản sửa, xóa metadata hay che mờ đều lưu sang bản sao mới), nhận diện chữ trong ảnh bằng **OCR gốc của hệ điều hành (có cache)**, tự động gom cụm ảnh theo tọa độ GPS kiểu Apple Photos và xuất dữ liệu **GeoJSON (RFC 7946)**.
 
 ![Giao diện bản đồ Exif_Map](assets/demo.jpg)
 
@@ -11,14 +11,14 @@
 * **Bản đồ tràn viền kiểu Apple Photos:** Hiển thị ảnh dưới dạng ghim vuông bo góc viền trắng có mũi nhọn; các ảnh gần nhau tự động gom cụm kèm bộ đếm số lượng ảnh và tách cụm mượt mà khi phóng to.
 * **OCR gốc hệ điều hành + Cache cục bộ:** Nhận diện chữ trong ảnh trực tiếp trên máy (macOS dùng **Apple Vision `vi-VN` + `en-US`**, Windows dùng **`Windows.Media.Ocr`**, Linux dùng **Tesseract**) và lưu kết quả vào `.exif_map_ocr_cache.json` theo kích thước + thời gian sửa đổi file để các lần quét sau gần như tức thì.
 * **Tìm kiếm nội dung chữ trong ảnh (hỗ trợ không dấu tiếng Việt):** Nhập `"nội dung A"` hoặc `"noi dung a"` vào ô tìm kiếm để lọc ngay những ảnh chứa chữ tương ứng và cập nhật đồng bộ các ghim trên bản đồ.
-* **Quản lý file ảnh chỉ đọc (Read-only):** Ngăn kéo kính mờ thu gọn được ở cạnh trái hỗ trợ xem dạng lưới/danh sách, lọc theo trạng thái GPS (`Tất cả`, `Có GPS`, `Không GPS`, `Đã chọn`, `Có chữ OCR`), lọc theo mẫu máy ảnh và sắp xếp theo thời gian chụp. Không bao giờ sửa đổi, di chuyển hay xóa tệp ảnh gốc.
+* **Không sửa file gốc (Non-destructive):** Ngăn kéo kính mờ thu gọn được ở cạnh trái hỗ trợ xem dạng lưới/danh sách, lọc theo trạng thái GPS (`Tất cả`, `Có GPS`, `Không GPS`, `Đã chọn`, `Có chữ OCR`), lọc theo mẫu máy ảnh và sắp xếp theo thời gian chụp. Không bao giờ sửa đổi, di chuyển hay xóa tệp ảnh/video gốc.
 * **Kéo thả trực tiếp:** Kéo thả từng ảnh hoặc cả thư mục (bao gồm thư mục con) vào ngăn kéo hoặc thả thẳng lên bất kỳ vị trí nào trên bản đồ.
 * **Đa định dạng ảnh:** Hỗ trợ JPEG, TIFF, HEIC/HEIF, PNG, WebP, AVIF thông qua [`kamadak-exif`](https://docs.rs/kamadak-exif).
 * **Nhập / Sửa EXIF xuất bản sao mới ([`little_exif`](https://crates.io/crates/little_exif)):** Chỉnh sửa tọa độ GPS (nhập tay hoặc **chấm trực tiếp trên bản đồ**), độ cao, ngày giờ chụp (`DateTimeOriginal`), hãng và mẫu máy (`Make`, `Model`) rồi lưu thành bản sao mới trong thư mục `exif_map_edited/` — giữ nguyên 100% ảnh gốc.
 * **Xóa sạch EXIF (1 ảnh & hàng loạt) xuất bản sao sạch:** Xuất bản sao vào `exif_map_clean/` theo 3 lớp an toàn (giữ nguyên 100% ảnh gốc):
-  1. **Tự động ưu tiên `exiftool -all=`** (nếu máy có cài [`exiftool`](https://exiftool.org/)) để xóa triệt để EXIF/XMP/IPTC/MakerNote trên mọi định dạng.
-  2. **Bộ cắt lossless thuần Rust/JS** cho **JPEG** (`APP1`/`APP12`/`APP13`/`COM`), **PNG** (`eXIf`/`tEXt`/`iTXt`/`zTXt`/`tIME`) và **WebP** (chunk RIFF `EXIF`/`XMP ` + xóa cờ `VP8X`) — không nén lại pixel.
-  3. **Chế độ Xóa tuyệt đối (Re-encode)** tích hợp sẵn ngay trên giao diện: vẽ lại pixel thuần (chấp nhận nén nhẹ) để đảm bảo sạch 100% không còn bất kỳ byte metadata ẩn nào cho ảnh nhạy cảm.
+  1. **Tự động ưu tiên `exiftool -all=`** (nếu máy có cài [`exiftool`](https://exiftool.org/)) để xóa triệt để EXIF/XMP/IPTC/MakerNote trên mọi định dạng, đặc biệt là ảnh iPhone **HEIC/HEIF**, **TIFF**, **AVIF**.
+  2. **Bộ cắt Whitelist lossless thuần Rust/JS** cho **JPEG** (chỉ giữ marker hiển thị, cắt APP lạ, MPF, COM và dữ liệu thừa sau EOI), **PNG** (kiểm tra CRC, giữ APNG, cắt C2PA/chunk lạ và dữ liệu thừa sau IEND) và **WebP** (chunk RIFF `EXIF`/`XMP ` + xóa cờ `VP8X`) — không nén lại pixel. Hậu kiểm bắt buộc bằng `verify_no_exif` (kiểm tra cả chữ ký XMP/IPTC trên cả HEIC/TIFF/AVIF).
+  3. **Chế độ Xóa tuyệt đối (Re-encode)** tích hợp sẵn ngay trên giao diện: vẽ lại pixel thuần (chấp nhận nén nhẹ) để đảm bảo sạch 100% không còn bất kỳ byte metadata ẩn nào cho ảnh nhạy cảm (với HEIC trên macOS, dùng Safari nếu không cài `exiftool`).
 * **Xóa sạch Metadata Video (Lossless — v0.6.0):** Hỗ trợ MP4, MOV, M4V, MKV, WebM, AVI, 3GP — giữ nguyên 100% video gốc và lưu bản sao sạch vào `exif_map_clean/`:
   1. **Trực tiếp trên trình duyệt (MP4/MOV/M4V/3GP):** Kéo thả để soi nhanh GPS/ngày quay/hộp metadata (`udta`, `meta`, `uuid`, `XMP_`, `©xyz`) bằng `file.slice()` và xóa sạch lossless tại chỗ (chuyển hộp metadata thành hộp `free` toàn byte `0`, đặt `creation_time`/`modification_time` về `0`, giữ nguyên offset `stco`/`co64` không nén lại khung hình).
   2. **Qua Server Rust cục bộ (không giới hạn dung lượng GB):** Ưu tiên `ffmpeg` remux lossless (`-map 0:v? -map 0:a? -map 0:s? -map_metadata -1 -map_chapters -1 -fflags +bitexact -c copy`) cắt sạch cả track ẩn (`tmcd`, `gpmd`) trên mọi định dạng; tự động fallback sang bộ xử lý ISO-BMFF thuần Rust cho MP4/MOV/M4V/3GP nếu chưa cài `ffmpeg`.
@@ -43,17 +43,18 @@
 
 ```text
 Exif_Map/
-├── Cargo.toml        # Khai báo package Exif_Map và các crate phụ thuộc
+├── Cargo.toml        # Khai báo package exif_map (v0.7.1) và các crate phụ thuộc
 ├── README.md         # Tài liệu hướng dẫn chi tiết
 ├── assets/
 │   ├── demo.jpg              # Ảnh minh họa giao diện bản đồ tổng quan Exif_Map
 │   └── demo_exif_detail.jpg  # Ảnh demo thực tế xem chi tiết EXIF trên nền vệ tinh
 ├── src/
-│   ├── main.rs       # Máy chủ cục bộ Axum (chỉ đọc), API OCR nền + chế độ CLI
-│   ├── ocr.rs        # Module OCR gốc hệ điều hành (macOS/Windows/Linux) + JSON cache
-│   └── writer.rs     # Module ghi/xóa EXIF (exiftool + lossless JPEG/PNG/WebP + little_exif) & copy clipboard
+│   ├── main.rs       # Máy chủ cục bộ Axum (không sửa file gốc), middleware bảo mật, API ảnh/video/OCR + CLI
+│   ├── ocr.rs        # Module OCR gốc hệ điều hành (macOS Vision / Windows WinRT qua env var / Linux Tesseract) + JSON cache
+│   └── writer.rs     # Module ghi/xóa EXIF Whitelist, xóa metadata & che mờ video, copy clipboard
 └── web/
-    └── index.html    # Giao diện Web UI (nhúng trực tiếp vào binary bằng include_str!)
+    ├── index.html    # Giao diện Web UI tự lưu trữ (nhúng vào binary bằng include_str!)
+    └── vendor/       # Thư viện offline cục bộ (tailwind.js, leaflet.js, leaflet.css, lucide.min.js)
 ```
 
 ## Cài đặt & Cách chạy

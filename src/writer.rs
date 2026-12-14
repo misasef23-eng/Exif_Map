@@ -121,7 +121,10 @@ pub fn verify_no_exif(path: &Path) -> Result<(), String> {
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
-    if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+    if matches!(
+        ext.as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "heic" | "heif" | "tif" | "tiff" | "avif"
+    ) {
         let bytes = fs::read(path)
             .map_err(|e| format!("Không thể đọc bản sao sạch để kiểm tra XMP/IPTC: {e}"))?;
         let forbidden: &[&[u8]] = &[
@@ -240,7 +243,10 @@ pub fn strip_metadata_copy(
             } else {
                 if let Err(err) = Metadata::new().write_to_file(&dst_path) {
                     let _ = fs::remove_file(&dst_path);
-                    return Err(format!("Lỗi xóa EXIF bằng little_exif: {err}"));
+                    let ext_label = if ext.is_empty() { "này" } else { ext.as_str() };
+                    return Err(format!(
+                        "Định dạng .{ext_label} chưa thể xóa EXIF lossless khi máy chưa cài exiftool (little_exif: {err}). Hãy cài `brew install exiftool` (macOS) để xóa sạch lossless, hoặc bật 'Xóa tuyệt đối (Re-encode)' trên Safari."
+                    ));
                 }
                 StripResult {
                     path: dst_path.clone(),
@@ -2249,6 +2255,28 @@ mod tests {
             keyframes: vec![VideoCensorKeyframe { t: 1.0, x: 0.1, y: 0.1, w: 0.2, h: 0.2 }],
         }];
         assert!(build_ffmpeg_censor_filtergraph(1280, 720, &bad).is_err());
+    }
+
+    #[test]
+    fn test_verify_no_exif_checks_xmp_iptc_on_heic_tiff_avif() {
+        let dir = std::env::temp_dir().join(format!("exif_map_verify_heic_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        for ext in ["heic", "heif", "tiff", "avif"] {
+            let dirty = dir.join(format!("dirty.{ext}"));
+            fs::write(&dirty, b"FAKEHEADER<x:xmpmeta>secret-gps</x:xmpmeta>").unwrap();
+            let err = verify_no_exif(&dirty).expect_err("Phải từ chối file còn XMP");
+            assert!(err.contains("<x:xmpmeta"), "Thông báo lỗi phải chỉ rõ XMP: {err}");
+
+            let clean = dir.join(format!("clean.{ext}"));
+            fs::write(&clean, b"FAKEHEADER_CLEAN_BYTES_ONLY").unwrap();
+            assert!(
+                verify_no_exif(&clean).is_ok(),
+                "File .{ext} không có EXIF/XMP/IPTC phải qua kiểm tra"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
 }

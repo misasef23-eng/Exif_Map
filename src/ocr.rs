@@ -154,10 +154,18 @@ do {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-#[cfg(target_os = "windows")]
-fn recognize_windows_ocr(image_path: &Path) -> Result<String, String> {
-    let ps_script = r#"
-param([string]$ImgPath)
+/// Script PowerShell nhận đường dẫn ảnh qua biến môi trường `EXIF_MAP_OCR_PATH`
+/// (không dùng `param(...)` với `-Command` vì PowerShell `-Command` nối chuỗi tham số chứ không bind `param`).
+/// Dùng `-LiteralPath` để an toàn tuyệt đối với tên file chứa dấu cách, tiếng Việt hoặc ký tự `[ ]`.
+#[allow(dead_code)]
+fn windows_ocr_powershell_script() -> &'static str {
+    r#"
+$ErrorActionPreference = 'Stop'
+$imgPath = $env:EXIF_MAP_OCR_PATH
+if ([string]::IsNullOrWhiteSpace($imgPath)) {
+    [Console]::Error.WriteLine('Thieu bien moi truong EXIF_MAP_OCR_PATH')
+    exit 1
+}
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
 $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
@@ -171,25 +179,31 @@ function Await($WinRtTask, $ResultType) {
     $netTask.Wait(-1) | Out-Null
     return $netTask.Result
 }
-$fullPath = (Resolve-Path $ImgPath).Path
+$fullPath = (Resolve-Path -LiteralPath $imgPath).Path
 $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($fullPath)) ([Windows.Storage.StorageFile])
 $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
 $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
 $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
 $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if ($null -eq $engine) {
+    [Console]::Error.WriteLine('Chua cai goi ngon ngu Windows OCR (Settings > Time & Language > Language).')
+    exit 4
+}
 $result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Write-Output $result.Text
-"#;
+"#
+}
 
+#[cfg(target_os = "windows")]
+fn recognize_windows_ocr(image_path: &Path) -> Result<String, String> {
     let output = Command::new("powershell")
+        .env("EXIF_MAP_OCR_PATH", image_path)
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            ps_script,
-            "-ImgPath",
-            &image_path.to_string_lossy(),
+            windows_ocr_powershell_script(),
         ])
         .output()
         .map_err(|e| format!("Không thể chạy Windows OCR qua PowerShell: {e}"))?;
@@ -256,5 +270,16 @@ mod tests {
     fn test_normalize_vi_matches_without_accents() {
         assert_eq!(normalize_vi("Nội Dung A — Đà Nẵng"), "noi dung a — da nang");
         assert!(normalize_vi("Tháp Rùa Hồ Hoàn Kiếm").contains(&normalize_vi("thap rua")));
+    }
+
+    #[test]
+    fn test_windows_ocr_script_uses_env_var_and_literal_path() {
+        let script = windows_ocr_powershell_script();
+        assert!(
+            !script.contains("param("),
+            "Không được dùng param(...) khi gọi PowerShell bằng -Command"
+        );
+        assert!(script.contains("$env:EXIF_MAP_OCR_PATH"));
+        assert!(script.contains("Resolve-Path -LiteralPath"));
     }
 }
