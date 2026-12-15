@@ -3834,4 +3834,30 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
+
+    #[test]
+    fn test_index_html_placeholders_appear_exactly_once() {
+        assert_eq!(
+            INDEX_HTML.matches(TOKEN_PLACEHOLDER).count(),
+            1,
+            "Placeholder token phải xuất hiện đúng 1 lần trong thẻ <meta>, không được lặp lại trong JS"
+        );
+        assert_eq!(
+            INDEX_HTML.matches(CSP_NONCE_PLACEHOLDER).count(),
+            1,
+            "Placeholder CSP nonce phải xuất hiện đúng 1 lần trong web/index.html"
+        );
+        let fake_token = "a".repeat(64);
+        let rendered = INDEX_HTML
+            .replace(TOKEN_PLACEHOLDER, &fake_token)
+            .replace(CSP_NONCE_PLACEHOLDER, "nonce123");
+        assert!(
+            !rendered.contains(TOKEN_PLACEHOLDER),
+            "HTML sau render không được còn placeholder token"
+        );
+        assert!(
+            rendered.contains("'__EXIF_MAP_' + 'TOKEN__'"),
+            "getApiToken() phải tách chuỗi so sánh để không bị .replace() thay nhầm thành token thật"
+        );
+    }
 }

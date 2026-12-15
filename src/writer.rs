@@ -792,6 +792,16 @@ pub fn verify_no_exif(path: &Path) -> Result<(), String> {
                         ));
                     }
                 }
+            } else if matches!(ext.as_str(), "jpg" | "jpeg") {
+                // JPEG chỉ được phép giữ duy nhất thẻ cấu trúc Orientation (1..=8) để ảnh dọc không bị lật ngang
+                for field in exif_data.fields() {
+                    if field.tag != exif::Tag::Orientation {
+                        return Err(format!(
+                            "Kiểm tra hậu xử lý thất bại: vẫn còn thẻ EXIF ({}) trong bản sao sạch.",
+                            field.tag
+                        ));
+                    }
+                }
             } else if let Some(first) = exif_data.fields().next() {
                 return Err(format!(
                     "Kiểm tra hậu xử lý thất bại: vẫn còn thẻ EXIF ({}) trong bản sao sạch.",
@@ -816,6 +826,9 @@ pub fn verify_no_exif(path: &Path) -> Result<(), String> {
 
     if matches!(ext.as_str(), "avif" | "heic" | "heif") {
         verify_isobmff_image_no_exif(path)?;
+    }
+    if matches!(ext.as_str(), "jpg" | "jpeg") {
+        verify_jpeg_segments_clean(path)?;
     }
 
     if matches!(
@@ -966,18 +979,163 @@ pub fn strip_jpeg_metadata(bytes: &[u8]) -> Result<Vec<u8>, String> {
     strip_jpeg_metadata_with_options(bytes, true)
 }
 
-/// Xóa metadata JPEG theo hướng WHITELIST:
-/// - Giữ: SOI, APP0 (JFIF), APP14 (Adobe CMYK/YCCK), APP2 ICC_PROFILE (nếu `keep_icc == true`),
-///   các marker cấu trúc ảnh (DQT, DHT, DAC, SOF0..SOF15, DRI, DNL, DHP, EXP, SOS, RST0..7, EOI).
-/// - Bỏ: mọi APPn khác (APP1, APP2 MPF/khác, APP3..APP13, APP15), COM, và mọi dữ liệu thừa sau EOI.
-/// - Duyệt chính xác luồng dữ liệu nén sau mỗi SOS (hỗ trợ cả JPEG Progressive nhiều SOS).
+/// Tạo phân đoạn APP1 EXIF tối giản (36 byte) chỉ chứa duy nhất 1 thẻ `Orientation` (2..=8)
+/// mà không sao chép bất kỳ byte nào từ tệp gốc, giúp ảnh chụp dọc không bị xoay ngang khi xóa lossless.
+fn build_minimal_orientation_app1(orientation: u8) -> [u8; 36] {
+    [
+        0xFF, 0xE1, // APP1 marker
+        0x00, 0x22, // length = 34 (2 + 32)
+        b'E', b'x', b'i', b'f', 0x00, 0x00, // Exif header
+        b'M', b'M', 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08, // TIFF big-endian, IFD0 at offset 8
+        0x00, 0x01, // 1 IFD0 entry
+        0x01, 0x12, // Tag: Orientation (0x0112)
+        0x00, 0x03, // Type: SHORT (3)
+        0x00, 0x00, 0x00, 0x01, // Count: 1
+        0x00, orientation, 0x00, 0x00, // Value (big-endian u16 left-aligned)
+        0x00, 0x00, 0x00, 0x00, // Next IFD offset = 0
+    ]
+}
+
+fn extract_jpeg_orientation(bytes: &[u8]) -> Option<u8> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let exif_data = ExifReader::new().read_from_container(&mut cursor).ok()?;
+    let field = exif_data.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
+    let val = field.value.get_uint(0)?;
+    if (2..=8).contains(&val) {
+        Some(val as u8)
+    } else {
+        None
+    }
+}
+
+/// Kiểm tra cấu trúc phân đoạn JPEG hậu xử lý: từ chối APP0 có thumbnail/JFXX,
+/// APP14 không đúng chuẩn Adobe 12 byte, APP2 không phải ICC_PROFILE, mọi APP3..13/15, COM,
+/// và dữ liệu thừa bám đuôi sau EOI.
+fn verify_jpeg_segments_clean(path: &Path) -> Result<(), String> {
+    let bytes = fs::read(path)
+        .map_err(|e| format!("Không thể đọc bản sao JPEG để kiểm tra phân đoạn: {e}"))?;
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Err("Kiểm tra hậu xử lý thất bại: bản sao JPEG thiếu header SOI.".to_string());
+    }
+    let mut i = 2usize;
+    let mut found_eoi = false;
+    while i < bytes.len() {
+        if bytes[i] != 0xFF {
+            return Err("Kiểm tra hậu xử lý thất bại: cấu trúc marker JPEG không hợp lệ.".to_string());
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Err("Kiểm tra hậu xử lý thất bại: JPEG bị cắt cụt.".to_string());
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD9 {
+            found_eoi = true;
+            if i != bytes.len() {
+                return Err("Kiểm tra hậu xử lý thất bại: vẫn còn dữ liệu thừa sau marker EOI trong JPEG.".to_string());
+            }
+            break;
+        }
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            return Err("Kiểm tra hậu xử lý thất bại: độ dài phân đoạn JPEG bị cắt cụt.".to_string());
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            return Err("Kiểm tra hậu xử lý thất bại: độ dài phân đoạn JPEG không hợp lệ.".to_string());
+        }
+        let seg_end = i + seg_len;
+        let payload = &bytes[i + 2..seg_end];
+
+        if marker == 0xDA {
+            i = seg_end;
+            let mut next_marker_pos = None;
+            while i < bytes.len() {
+                if bytes[i] == 0xFF {
+                    let ff_pos = i;
+                    while i < bytes.len() && bytes[i] == 0xFF {
+                        i += 1;
+                    }
+                    if i >= bytes.len() {
+                        break;
+                    }
+                    let nb = bytes[i];
+                    if nb == 0x00 || (0xD0..=0xD7).contains(&nb) {
+                        i += 1;
+                        continue;
+                    }
+                    next_marker_pos = Some(ff_pos);
+                    break;
+                }
+                i += 1;
+            }
+            i = next_marker_pos.ok_or_else(|| {
+                "Kiểm tra hậu xử lý thất bại: thiếu EOI sau luồng nén JPEG.".to_string()
+            })?;
+            continue;
+        }
+
+        match marker {
+            0xE0 => {
+                let valid_jfif = payload.len() == 14
+                    && payload.starts_with(b"JFIF\0")
+                    && payload[12] == 0
+                    && payload[13] == 0;
+                if !valid_jfif {
+                    return Err("Kiểm tra hậu xử lý thất bại: phân đoạn APP0 chứa thumbnail hoặc dữ liệu không phải JFIF chuẩn.".to_string());
+                }
+            }
+            0xE1 => {
+                // Chỉ chấp nhận APP1 tối giản đúng 32 byte chứa duy nhất Orientation (hoặc đã được kamadak-exif kiểm tra ở trên)
+                if payload.len() != 32 || !payload.starts_with(b"Exif\0\0") {
+                    return Err("Kiểm tra hậu xử lý thất bại: vẫn còn phân đoạn APP1 chứa metadata trong JPEG.".to_string());
+                }
+            }
+            0xE2 => {
+                if !payload.starts_with(b"ICC_PROFILE\0") || payload.starts_with(b"MPF\0") {
+                    return Err("Kiểm tra hậu xử lý thất bại: vẫn còn phân đoạn APP2 phi ICC trong JPEG.".to_string());
+                }
+            }
+            0xEE => {
+                if payload.len() != 12 || !payload.starts_with(b"Adobe\0") {
+                    return Err("Kiểm tra hậu xử lý thất bại: phân đoạn APP14 không phải chuẩn Adobe 12 byte.".to_string());
+                }
+            }
+            0xE3..=0xED | 0xEF | 0xFE => {
+                return Err(format!(
+                    "Kiểm tra hậu xử lý thất bại: vẫn còn phân đoạn metadata 0xFF{marker:02X} trong JPEG."
+                ));
+            }
+            _ => {}
+        }
+        i = seg_end;
+    }
+    if !found_eoi {
+        return Err("Kiểm tra hậu xử lý thất bại: JPEG thiếu marker EOI.".to_string());
+    }
+    Ok(())
+}
+
+/// Xóa metadata JPEG theo hướng WHITELIST nghiêm ngặt:
+/// - Giữ: SOI, APP0 JFIF chuẩn 14 byte (cắt sạch thumbnail nhúng & bỏ JFXX), APP14 Adobe chuẩn 12 byte,
+///   APP2 ICC_PROFILE (nếu `keep_icc == true`), các marker cấu trúc ảnh, SOS, EOI.
+/// - Bảo toàn duy nhất thẻ Orientation (2..=8) bằng phân đoạn APP1 tổng hợp 36 byte (0 byte từ file gốc)
+///   để ảnh chụp dọc không bị xoay ngang.
+/// - Bỏ: mọi APP1 gốc (EXIF/GPS/XMP/MakerNote), APP2 MPF, APP3..APP13, APP15, COM và dữ liệu thừa sau EOI.
 pub fn strip_jpeg_metadata_with_options(bytes: &[u8], keep_icc: bool) -> Result<Vec<u8>, String> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return Err("Tệp JPEG không hợp lệ (thiếu header SOI 0xFFD8).".to_string());
     }
 
+    let preserved_orientation = extract_jpeg_orientation(bytes);
+
     let mut out = Vec::with_capacity(bytes.len());
     out.extend_from_slice(&[0xFF, 0xD8]);
+    let mut orientation_written = false;
 
     let mut i = 2usize;
     let mut found_sos = false;
@@ -1033,6 +1191,12 @@ pub fn strip_jpeg_metadata_with_options(bytes: &[u8], keep_icc: bool) -> Result<
         let payload = &bytes[i + 2..seg_end];
 
         if marker == 0xDA {
+            if !orientation_written {
+                if let Some(orient) = preserved_orientation {
+                    out.extend_from_slice(&build_minimal_orientation_app1(orient));
+                    orientation_written = true;
+                }
+            }
             found_sos = true;
             out.extend_from_slice(&[0xFF, 0xDA]);
             out.extend_from_slice(&bytes[i..seg_end]);
@@ -1071,8 +1235,35 @@ pub fn strip_jpeg_metadata_with_options(bytes: &[u8], keep_icc: bool) -> Result<
             continue;
         }
 
+        if marker == 0xE0 {
+            // Chỉ giữ APP0 JFIF chuẩn đúng 14 byte, cắt sạch thumbnail nhúng (Xthumbnail/Ythumbnail) và bỏ mọi JFXX/payload lạ
+            if payload.len() >= 14 && payload.starts_with(b"JFIF\0") {
+                let mut clean_jfif = [0u8; 14];
+                clean_jfif.copy_from_slice(&payload[..14]);
+                clean_jfif[12] = 0; // Xthumbnail = 0
+                clean_jfif[13] = 0; // Ythumbnail = 0
+                out.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
+                out.extend_from_slice(&clean_jfif);
+            }
+            if !orientation_written {
+                if let Some(orient) = preserved_orientation {
+                    out.extend_from_slice(&build_minimal_orientation_app1(orient));
+                    orientation_written = true;
+                }
+            }
+            i = seg_end;
+            continue;
+        }
+
+        if !orientation_written {
+            if let Some(orient) = preserved_orientation {
+                out.extend_from_slice(&build_minimal_orientation_app1(orient));
+                orientation_written = true;
+            }
+        }
+
         let keep = match marker {
-            0xE0 | 0xEE => true,
+            0xEE => payload.len() == 12 && payload.starts_with(b"Adobe\0"),
             0xE2 => {
                 keep_icc
                     && payload.starts_with(b"ICC_PROFILE\0")
@@ -1352,6 +1543,23 @@ pub fn normalize_exif_datetime(raw: &str) -> Option<String> {
     Some(format!("{date} {time}"))
 }
 
+/// Mã hóa phần trăm (percent-encoding chuẩn RFC 8089 / RFC 3986) cho đường dẫn trong `file://` URI,
+/// loại bỏ nguy cơ chèn dòng/ký tự điều khiển và hỗ trợ tên tệp có khoảng trắng, `#`, `?`, `%`, tiếng Việt UTF-8.
+#[allow(dead_code)]
+fn encode_file_uri_path(raw_bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(raw_bytes.len() + 16);
+    for &b in raw_bytes {
+        let unreserved = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err("Không tìm thấy tệp ảnh để sao chép vào clipboard.".to_string());
@@ -1360,13 +1568,11 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
-        let escaped = canonical
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        let script = format!("set the clipboard to (POSIX file \"{escaped}\")");
         let mut cmd = Command::new("osascript");
-        cmd.arg("-e").arg(&script);
+        cmd.arg("-e")
+            .arg("on run argv\nset the clipboard to (POSIX file (item 1 of argv))\nend run")
+            .arg("--")
+            .arg(canonical.as_os_str());
         let output = run_command_with_timeout(&mut cmd, Duration::from_secs(15), "osascript")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1379,10 +1585,14 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
     {
         let raw = canonical.to_string_lossy();
         let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-        let escaped = clean.replace('\'', "''");
-        let ps_cmd = format!("Set-Clipboard -LiteralPath '{escaped}'");
         let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-STA", "-Command", &ps_cmd]);
+        cmd.args([
+            "-NoProfile",
+            "-STA",
+            "-Command",
+            "Set-Clipboard -LiteralPath $env:EXIF_MAP_CLIP_PATH",
+        ]);
+        cmd.env("EXIF_MAP_CLIP_PATH", clean);
         let output = run_command_with_timeout(&mut cmd, Duration::from_secs(15), "PowerShell Set-Clipboard")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1393,7 +1603,9 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let uri = format!("file://{}\n", canonical.to_string_lossy());
+        use std::os::unix::ffi::OsStrExt;
+        let encoded_path = encode_file_uri_path(canonical.as_os_str().as_bytes());
+        let uri = format!("file://{encoded_path}\r\n");
         let candidates: &[(&str, &[&str])] = &[
             ("wl-copy", &["--type", "text/uri-list"]),
             ("xclip", &["-selection", "clipboard", "-t", "text/uri-list"]),
@@ -2077,7 +2289,7 @@ pub fn strip_video_metadata_copy(
     // Tầng 1: Ưu tiên ffmpeg lossless remux (sạch nhất, hỗ trợ cả MP4/MOV/MKV/WebM/AVI và cắt track dữ liệu ẩn)
     if let Some(ffmpeg_bin) = ffmpeg_binary() {
         let mut cmd = Command::new(&ffmpeg_bin);
-        cmd.args(["-y", "-v", "error", "-i"])
+        cmd.args(["-n", "-v", "error", "-i"])
             .arg(src_path)
             .args([
                 "-map",
@@ -2541,7 +2753,7 @@ pub fn censor_video_copy(
         "Không tìm thấy ffmpeg trong PATH hệ thống. Hãy cài đặt ffmpeg để xuất video che mờ.".to_string()
     })?;
     let mut cmd = Command::new(&ffmpeg_bin);
-    cmd.args(["-y", "-v", "error", "-i"])
+    cmd.args(["-n", "-v", "error", "-i"])
         .arg(src_path)
         .args(["-filter_complex", &filter_complex, "-map", "[vout]", "-map", "0:a?"]);
 
@@ -3290,6 +3502,68 @@ exit 0
         assert!(!outside_target.exists(), "Không được tạo tệp đích ngoài ý muốn");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_strip_jpeg_removes_jfif_thumbnail_invalid_app14_and_preserves_orientation() {
+        // Tạo JPEG giả lập có:
+        // - APP0 JFIF kèm thumbnail 2x1 RGB (6 byte)
+        // - APP0 JFXX (phải bị xóa)
+        // - APP1 EXIF chứa Orientation = 6 (90° CW)
+        // - APP14 lạ không phải Adobe 12 byte (phải bị xóa)
+        // - Dữ liệu nén giả + EOI + dữ liệu thừa bám đuôi (phải bị xóa)
+        let mut jpeg = Vec::new();
+        jpeg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+
+        // APP0 JFIF with 2x1 RGB thumbnail (14 + 6 = 20 payload bytes -> len = 22)
+        jpeg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x16]);
+        jpeg.extend_from_slice(b"JFIF\0");
+        jpeg.extend_from_slice(&[0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x02, 0x01]);
+        jpeg.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]); // embedded thumbnail
+
+        // APP0 JFXX (must be stripped)
+        jpeg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x09]);
+        jpeg.extend_from_slice(b"JFXX\0\x10\x99");
+
+        // APP1 with Orientation = 6
+        jpeg.extend_from_slice(&build_minimal_orientation_app1(6));
+
+        // Invalid APP14 (not Adobe\0 12-byte)
+        jpeg.extend_from_slice(&[0xFF, 0xEE, 0x00, 0x08]);
+        jpeg.extend_from_slice(b"SNEAKY");
+
+        // Minimal SOS + EOI + trailing garbage
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00, 0x12, 0x34, 0xFF, 0xD9]);
+        jpeg.extend_from_slice(b"TRAILING_SECRET");
+
+        let cleaned = strip_jpeg_metadata(&jpeg).expect("Phải cắt JPEG thành công");
+        assert!(!cleaned.windows(6).any(|w| w == b"SNEAKY"), "APP14 lạ phải bị xóa");
+        assert!(!cleaned.windows(4).any(|w| w == b"JFXX"), "APP0 JFXX phải bị xóa");
+        assert!(!cleaned.windows(15).any(|w| w == b"TRAILING_SECRET"), "Dữ liệu sau EOI phải bị xóa");
+        assert_eq!(
+            extract_jpeg_orientation(&cleaned),
+            Some(6),
+            "Thẻ Orientation = 6 phải được bảo toàn để ảnh chụp dọc không bị xoay ngang"
+        );
+
+        let dir = std::env::temp_dir().join(format!("exif_map_jpeg_clean_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("out.jpg");
+        write_private_file(&p, &cleaned).unwrap();
+        verify_no_exif(&p).expect("Bản JPEG sạch có Orientation tối giản phải qua verify_no_exif");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_encode_file_uri_path() {
+        let encoded = encode_file_uri_path("/tmp/ảnh có dấu #1?a%20b\n".as_bytes());
+        assert!(!encoded.contains(' '));
+        assert!(!encoded.contains('#'));
+        assert!(!encoded.contains('?'));
+        assert!(!encoded.contains('\n'));
+        assert!(encoded.starts_with("/tmp/"));
+        assert!(encoded.contains("%231%3Fa%2520b%0A"));
     }
 
 }
