@@ -16,7 +16,7 @@ use ocr::{normalize_vi, OcrCache};
 use writer::{
     censor_video_copy, copy_file_to_clipboard, inspect_video_metadata, is_exiftool_available,
     is_supported_video, restrict_private_file_permissions, strip_metadata_copy,
-    strip_video_metadata_copy, write_metadata_copy, MetadataPatch, VideoCensorRegion,
+    strip_video_metadata_copy_with_options, write_metadata_copy, MetadataPatch, VideoCensorRegion,
     VideoMetadataSummary,
 };
 use serde::{Deserialize, Serialize};
@@ -1074,6 +1074,8 @@ struct VideoStripRequest {
     path: String,
     #[serde(default)]
     custom_name: Option<String>,
+    #[serde(default)]
+    reencode: bool,
 }
 
 #[derive(Serialize)]
@@ -1229,6 +1231,7 @@ async fn api_strip_video(
     } else {
         None
     };
+    let reencode = payload.reencode;
 
     let work = tokio::task::spawn_blocking(move || {
         let mut items = Vec::new();
@@ -1237,7 +1240,7 @@ async fn api_strip_video(
 
         for src_path in targets {
             let src_str = src_path.to_string_lossy().into_owned();
-            match strip_video_metadata_copy(&src_path, custom_name.as_deref()) {
+            match strip_video_metadata_copy_with_options(&src_path, custom_name.as_deref(), reencode) {
                 Ok(result) => {
                     let id = next_unique_id("vidclean");
                     let filename = result

@@ -2266,6 +2266,14 @@ pub fn strip_video_metadata_copy(
     src_path: &Path,
     custom_name: Option<&str>,
 ) -> Result<StripResult, String> {
+    strip_video_metadata_copy_with_options(src_path, custom_name, false)
+}
+
+pub fn strip_video_metadata_copy_with_options(
+    src_path: &Path,
+    custom_name: Option<&str>,
+    reencode_bitstream: bool,
+) -> Result<StripResult, String> {
     if !src_path.exists() || !src_path.is_file() {
         return Err("Không tìm thấy tệp video gốc.".to_string());
     }
@@ -2279,6 +2287,94 @@ pub fn strip_video_metadata_copy(
             "Định dạng video '.{ext}' chưa được hỗ trợ (hỗ trợ: {}).",
             SUPPORTED_VIDEO_EXTS.join(", ")
         ));
+    }
+
+    if reencode_bitstream {
+        let ffmpeg_bin = ffmpeg_binary().ok_or_else(|| {
+            "Chế độ Re-encode sạch bitstream yêu cầu cài đặt `ffmpeg` (macOS: `brew install ffmpeg`, Windows: `winget install Gyan.FFmpeg`, Linux: `sudo apt install ffmpeg`).".to_string()
+        })?;
+        let parent_dir = src_path
+            .parent()
+            .ok_or_else(|| "Không xác định được thư mục chứa video gốc.".to_string())?;
+        let out_dir = parent_dir.join("exif_map_clean");
+        ensure_safe_output_dir(&out_dir)?;
+
+        let src_stem = src_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("video");
+        let base_name = custom_name
+            .and_then(|raw| sanitize_custom_stem(raw, "mp4"))
+            .unwrap_or_else(|| format!("{src_stem}_clean_reencode"));
+        let mut dst_path = out_dir.join(format!("{base_name}.mp4"));
+        let mut n: u32 = 2;
+        while dst_path.symlink_metadata().is_ok() {
+            dst_path = out_dir.join(format!("{base_name}_{n}.mp4"));
+            n += 1;
+        }
+
+        let mut cmd = Command::new(&ffmpeg_bin);
+        cmd.args(["-n", "-v", "error", "-i"])
+            .arg(src_path)
+            .args([
+                "-map",
+                "0:v:0?",
+                "-map",
+                "0:a:0?",
+                "-map_metadata",
+                "-1",
+                "-map_chapters",
+                "-1",
+                "-fflags",
+                "+bitexact",
+                "-flags:v",
+                "+bitexact",
+                "-flags:a",
+                "+bitexact",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "medium",
+                "-crf",
+                "20",
+                "-pix_fmt",
+                "yuv420p",
+                "-x264-params",
+                "write_sei=0",
+                "-bsf:v",
+                "filter_units=remove_types=6",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&dst_path);
+
+        let output = run_command_with_timeout(&mut cmd, Duration::from_secs(900), "ffmpeg re-encode")?;
+        let ok_file = output.status.success()
+            && fs::metadata(&dst_path).map(|m| m.len() > 0).unwrap_or(false);
+        if !ok_file {
+            let _ = fs::remove_file(&dst_path);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("Re-encode video bằng ffmpeg thất bại: {}", stderr.trim()));
+        }
+        if let Err(err) = strip_mp4_file_lossless(&dst_path) {
+            let _ = fs::remove_file(&dst_path);
+            return Err(format!("Hậu xử lý MP4 sau re-encode thất bại: {err}"));
+        }
+        if let Err(err) = verify_video_clean(&dst_path) {
+            let _ = fs::remove_file(&dst_path);
+            return Err(err);
+        }
+        restrict_private_file_permissions(&dst_path);
+        return Ok(StripResult {
+            path: dst_path,
+            method: "ffmpeg_reencode".to_string(),
+            warning: None,
+        });
     }
 
     let dst_path = next_copy_path_in_dir(src_path, "exif_map_clean", "clean", custom_name)?;
