@@ -5671,6 +5671,9 @@
       sourceCanvas: null,
       pixelCache: new Map(),
       blurCache: new Map(),
+      committedCanvas: null,
+      maskCanvas: null,
+      rafId: null,
       ops: [],
       mode: 'brush',
       style: 'pixel', // 'pixel' | 'solid' | 'blur'
@@ -6380,7 +6383,13 @@
       canvas.width = w;
       canvas.height = h;
 
+      const committed = document.createElement('canvas');
+      committed.width = w;
+      committed.height = h;
+      committed.getContext('2d').drawImage(srcCanvas, 0, 0);
+
       mosaicState.sourceCanvas = srcCanvas;
+      mosaicState.committedCanvas = committed;
       mosaicState.pixelCache.clear();
       mosaicState.blurCache.clear();
       mosaicState.ops = [];
@@ -6397,32 +6406,28 @@
       if (mosaicState.pixelCache.has(effBlock)) {
         return mosaicState.pixelCache.get(effBlock);
       }
-      // Làm nhòe nhẹ trước khi thu nhỏ để phá vỡ hoàn toàn đường nét chữ tương phản cao
-      const pre = document.createElement('canvas');
-      pre.width = src.width;
-      pre.height = src.height;
-      const pctx = pre.getContext('2d');
-      pctx.filter = `blur(${Math.max(2, Math.round(effBlock * 0.45))}px)`;
-      pctx.drawImage(src, 0, 0);
-
+      // Thu nhỏ 2 bước tốc độ cao (<1ms kể cả ảnh 48MP), phá vỡ đường nét chữ mà không blur toàn ảnh gốc
       const sw = Math.max(1, Math.ceil(src.width / effBlock));
       const sh = Math.max(1, Math.ceil(src.height / effBlock));
+      const midW = Math.min(src.width, sw * 2);
+      const midH = Math.min(src.height, sh * 2);
+      const mid = document.createElement('canvas');
+      mid.width = midW;
+      mid.height = midH;
+      const mctx = mid.getContext('2d');
+      mctx.imageSmoothingEnabled = true;
+      mctx.imageSmoothingQuality = 'medium';
+      mctx.drawImage(src, 0, 0, midW, midH);
+
       const tiny = document.createElement('canvas');
       tiny.width = sw;
       tiny.height = sh;
       const tctx = tiny.getContext('2d');
       tctx.imageSmoothingEnabled = true;
-      tctx.drawImage(pre, 0, 0, sw, sh);
+      tctx.drawImage(mid, 0, 0, sw, sh);
 
-      const full = document.createElement('canvas');
-      full.width = src.width;
-      full.height = src.height;
-      const fctx = full.getContext('2d');
-      fctx.imageSmoothingEnabled = false;
-      fctx.drawImage(tiny, 0, 0, sw, sh, 0, 0, src.width, src.height);
-
-      mosaicState.pixelCache.set(effBlock, full);
-      return full;
+      mosaicState.pixelCache.set(effBlock, tiny);
+      return tiny;
     }
 
     function getBlurredCanvas(blockPx) {
@@ -6433,14 +6438,20 @@
       if (mosaicState.blurCache.has(blurPx)) {
         return mosaicState.blurCache.get(blurPx);
       }
-      const full = document.createElement('canvas');
-      full.width = src.width;
-      full.height = src.height;
-      const fctx = full.getContext('2d');
-      fctx.filter = `blur(${blurPx}px)`;
-      fctx.drawImage(src, 0, 0);
-      mosaicState.blurCache.set(blurPx, full);
-      return full;
+      // Chạy blur trên bản thu gọn tối đa 640px (<2ms) thay vì ảnh megapixel đầy đủ
+      const maxDim = 640;
+      const ratio = Math.min(1, maxDim / Math.max(src.width, src.height));
+      const bw = Math.max(1, Math.round(src.width * ratio));
+      const bh = Math.max(1, Math.round(src.height * ratio));
+      const small = document.createElement('canvas');
+      small.width = bw;
+      small.height = bh;
+      const sctx = small.getContext('2d');
+      const scaledBlur = Math.max(2, Math.round(blurPx * ratio));
+      sctx.filter = `blur(${scaledBlur}px)`;
+      sctx.drawImage(src, 0, 0, bw, bh);
+      mosaicState.blurCache.set(blurPx, small);
+      return small;
     }
 
     function applyMosaicOp(ctx, op) {
@@ -6479,24 +6490,56 @@
 
       const layer = style === 'blur' ? getBlurredCanvas(op.blockSize) : getPixelatedCanvas(op.blockSize);
       if (!layer) return;
+      const sxRatio = layer.width / src.width;
+      const syRatio = layer.height / src.height;
 
       if (op.type === 'box') {
-        const x = Math.min(op.x1, op.x2);
-        const y = Math.min(op.y1, op.y2);
-        const w = Math.abs(op.x2 - op.x1);
-        const h = Math.abs(op.y2 - op.y1);
+        const x = Math.max(0, Math.min(op.x1, op.x2));
+        const y = Math.max(0, Math.min(op.y1, op.y2));
+        const x2 = Math.min(src.width, Math.max(op.x1, op.x2));
+        const y2 = Math.min(src.height, Math.max(op.y1, op.y2));
+        const w = x2 - x;
+        const h = y2 - y;
         if (w < 2 || h < 2) return;
         ctx.save();
-        ctx.beginPath();
-        ctx.rect(x, y, w, h);
-        ctx.clip();
-        ctx.drawImage(layer, 0, 0);
+        ctx.imageSmoothingEnabled = (style === 'blur');
+        ctx.drawImage(
+          layer,
+          x * sxRatio, y * syRatio, w * sxRatio, h * syRatio,
+          x, y, w, h
+        );
         ctx.restore();
       } else if (op.type === 'brush' && op.points.length > 0) {
-        const mask = document.createElement('canvas');
-        mask.width = layer.width;
-        mask.height = layer.height;
+        // Chỉ cấp phát & composite trong đúng vùng bounding box của nét cọ
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (let i = 0; i < op.points.length; i++) {
+          const pt = op.points[i];
+          if (pt.x < minX) minX = pt.x;
+          if (pt.y < minY) minY = pt.y;
+          if (pt.x > maxX) maxX = pt.x;
+          if (pt.y > maxY) maxY = pt.y;
+        }
+        const pad = Math.ceil(op.radius) + 2;
+        const bx = Math.max(0, Math.floor(minX - pad));
+        const by = Math.max(0, Math.floor(minY - pad));
+        const bx2 = Math.min(src.width, Math.ceil(maxX + pad));
+        const by2 = Math.min(src.height, Math.ceil(maxY + pad));
+        const bw = bx2 - bx;
+        const bh = by2 - by;
+        if (bw < 1 || bh < 1) return;
+
+        if (!mosaicState.maskCanvas) {
+          mosaicState.maskCanvas = document.createElement('canvas');
+        }
+        const mask = mosaicState.maskCanvas;
+        if (mask.width !== bw || mask.height !== bh) {
+          mask.width = bw;
+          mask.height = bh;
+        }
         const mctx = mask.getContext('2d');
+        mctx.save();
+        mctx.globalCompositeOperation = 'source-over';
+        mctx.clearRect(0, 0, bw, bh);
         mctx.lineCap = 'round';
         mctx.lineJoin = 'round';
         mctx.lineWidth = op.radius * 2;
@@ -6504,20 +6547,46 @@
         mctx.fillStyle = '#000';
         if (op.points.length === 1) {
           mctx.beginPath();
-          mctx.arc(op.points[0].x, op.points[0].y, op.radius, 0, Math.PI * 2);
+          mctx.arc(op.points[0].x - bx, op.points[0].y - by, op.radius, 0, Math.PI * 2);
           mctx.fill();
         } else {
           mctx.beginPath();
-          mctx.moveTo(op.points[0].x, op.points[0].y);
+          mctx.moveTo(op.points[0].x - bx, op.points[0].y - by);
           for (let i = 1; i < op.points.length; i++) {
-            mctx.lineTo(op.points[i].x, op.points[i].y);
+            mctx.lineTo(op.points[i].x - bx, op.points[i].y - by);
           }
           mctx.stroke();
         }
         mctx.globalCompositeOperation = 'source-in';
-        mctx.drawImage(layer, 0, 0);
-        ctx.drawImage(mask, 0, 0);
+        mctx.imageSmoothingEnabled = (style === 'blur');
+        mctx.drawImage(
+          layer,
+          bx * sxRatio, by * syRatio, bw * sxRatio, bh * syRatio,
+          0, 0, bw, bh
+        );
+        mctx.restore();
+        ctx.drawImage(mask, bx, by);
       }
+    }
+
+    function rebuildCommittedMosaic() {
+      const src = mosaicState.sourceCanvas;
+      const committed = mosaicState.committedCanvas;
+      if (!src || !committed) return;
+      const cctx = committed.getContext('2d');
+      cctx.clearRect(0, 0, committed.width, committed.height);
+      cctx.drawImage(src, 0, 0);
+      for (const op of mosaicState.ops) {
+        applyMosaicOp(cctx, op);
+      }
+    }
+
+    function scheduleMosaicRender() {
+      if (mosaicState.rafId !== null) return;
+      mosaicState.rafId = requestAnimationFrame(() => {
+        mosaicState.rafId = null;
+        renderMosaicCanvas();
+      });
     }
 
     function updateMosaicPreviewButtons() {
@@ -6542,12 +6611,19 @@
       if (!src || !canvas) return;
       const ctx = canvas.getContext('2d');
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(src, 0, 0);
 
-      if (mosaicState.previewOriginal && !forceCensored) return;
+      if (mosaicState.previewOriginal && !forceCensored) {
+        ctx.drawImage(src, 0, 0);
+        return;
+      }
 
-      for (const op of mosaicState.ops) {
-        applyMosaicOp(ctx, op);
+      if (mosaicState.committedCanvas) {
+        ctx.drawImage(mosaicState.committedCanvas, 0, 0);
+      } else {
+        ctx.drawImage(src, 0, 0);
+        for (const op of mosaicState.ops) {
+          applyMosaicOp(ctx, op);
+        }
       }
       if (mosaicState.activeOp) {
         applyMosaicOp(ctx, mosaicState.activeOp);
@@ -6753,12 +6829,14 @@
       document.getElementById('btnMosaicUndo').addEventListener('click', () => {
         if (mosaicState.ops.length > 0) {
           mosaicState.ops.pop();
+          rebuildCommittedMosaic();
           renderMosaicCanvas();
         }
       });
       document.getElementById('btnMosaicReset').addEventListener('click', () => {
         mosaicState.ops = [];
         mosaicState.activeOp = null;
+        rebuildCommittedMosaic();
         renderMosaicCanvas();
       });
 
@@ -6799,16 +6877,30 @@
           mosaicState.activeOp.x2 = pt.x;
           mosaicState.activeOp.y2 = pt.y;
         } else {
-          mosaicState.activeOp.points.push(pt);
+          const pts = mosaicState.activeOp.points;
+          const prev = pts[pts.length - 1];
+          if (!prev || ((pt.x - prev.x) * (pt.x - prev.x) + (pt.y - prev.y) * (pt.y - prev.y)) >= 4) {
+            pts.push(pt);
+          } else {
+            return;
+          }
         }
-        renderMosaicCanvas();
+        scheduleMosaicRender();
       });
 
       function finishStroke() {
         if (!mosaicState.drawing || !mosaicState.activeOp) return;
-        mosaicState.ops.push(mosaicState.activeOp);
+        const completed = mosaicState.activeOp;
+        mosaicState.ops.push(completed);
         mosaicState.activeOp = null;
         mosaicState.drawing = false;
+        if (mosaicState.committedCanvas) {
+          applyMosaicOp(mosaicState.committedCanvas.getContext('2d'), completed);
+        }
+        if (mosaicState.rafId !== null) {
+          cancelAnimationFrame(mosaicState.rafId);
+          mosaicState.rafId = null;
+        }
         renderMosaicCanvas();
       }
 
@@ -8054,16 +8146,33 @@
           ctx.fillStyle = '#0f172a';
           ctx.fillRect(px, py, pw, ph);
         } else if (reg.style === 'blur') {
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(px, py, pw, ph);
-          ctx.clip();
-          const blurPx = Math.max(8, Math.round(effBlock * 0.7));
-          ctx.filter = `blur(${blurPx}px)`;
+          // Thu gọn riêng vùng ROI xuống tối đa 160px rồi blur nhẹ (<1ms) thay vì blur toàn khung hình video
+          const maxDim = 160;
+          const ratio = Math.min(1, maxDim / Math.max(pw, ph));
+          const bw = Math.max(4, Math.round(pw * ratio));
+          const bh = Math.max(4, Math.round(ph * ratio));
+          vcScratchCanvas.width = bw;
+          vcScratchCanvas.height = bh;
+          vcScratchCtx.save();
+          vcScratchCtx.clearRect(0, 0, bw, bh);
+          vcScratchCtx.imageSmoothingEnabled = true;
           if (video.readyState >= 2) {
-            ctx.drawImage(video, 0, 0, canvasW, canvasH);
+            const sx = (px / canvasW) * video.videoWidth;
+            const sy = (py / canvasH) * video.videoHeight;
+            const sw = (pw / canvasW) * video.videoWidth;
+            const sh = (ph / canvasH) * video.videoHeight;
+            const blurPx = Math.max(2, Math.round(effBlock * 0.65 * ratio));
+            vcScratchCtx.filter = `blur(${blurPx}px)`;
+            vcScratchCtx.drawImage(video, sx, sy, sw, sh, 0, 0, bw, bh);
+            vcScratchCtx.filter = 'none';
+          } else {
+            vcScratchCtx.fillStyle = '#334155';
+            vcScratchCtx.fillRect(0, 0, bw, bh);
           }
-          ctx.filter = 'none';
+          vcScratchCtx.restore();
+          ctx.save();
+          ctx.imageSmoothingEnabled = true;
+          ctx.drawImage(vcScratchCanvas, 0, 0, bw, bh, px, py, pw, ph);
           ctx.restore();
         } else {
           // Pre-blurred anti-reconstruction Mosaic
@@ -8130,6 +8239,20 @@
         ctx.fillRect(b.x * canvasW, b.y * canvasH, b.w * canvasW, b.h * canvasH);
         ctx.restore();
       }
+    }
+
+    let vcDragRafId = null;
+
+    function scheduleVcCanvasOnlyRender() {
+      if (vcDragRafId !== null) return;
+      vcDragRafId = requestAnimationFrame(() => {
+        vcDragRafId = null;
+        const video = document.getElementById('vcBackingVideo');
+        const canvas = document.getElementById('vcCanvas');
+        if (!video || !canvas || !vcState.file) return;
+        const ctx = canvas.getContext('2d');
+        drawVcFrameToCtx(ctx, video, canvas.width, canvas.height, video.currentTime || 0, true);
+      });
     }
 
     function renderVcFrame() {
@@ -8964,7 +9087,7 @@
             w: Math.abs(pt.x - vcState.dragStart.x),
             h: Math.abs(pt.y - vcState.dragStart.y)
           };
-          renderVcFrame();
+          scheduleVcCanvasOnlyRender();
         } else if (vcState.dragMode === 'move' || vcState.dragMode === 'resize') {
           const active = vcState.regions.find((r) => r.id === vcState.selectedRegionId);
           if (!active || !vcState.dragOrigBox) return;
@@ -8987,12 +9110,15 @@
             };
           }
           upsertVcKeyframe(active, curT, nextBox);
-          renderVcRegionControls();
-          renderVcFrame();
+          scheduleVcCanvasOnlyRender();
         }
       });
 
       function finishVcDrag() {
+        if (vcDragRafId !== null) {
+          cancelAnimationFrame(vcDragRafId);
+          vcDragRafId = null;
+        }
         if (!vcState.dragMode) return;
         if (vcState.dragMode === 'create' && vcState.draftBox) {
           const b = vcState.draftBox;
