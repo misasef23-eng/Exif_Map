@@ -6398,15 +6398,17 @@
       renderMosaicCanvas();
     }
 
-    function getPixelatedCanvas(blockPx) {
+    function getPixelGrid(blockPx) {
       const src = mosaicState.sourceCanvas;
       if (!src) return null;
-      const scale = Math.max(src.width, src.height) / 800;
-      const effBlock = Math.max(10, Math.round(blockPx * Math.max(0.9, scale)));
+      // Tỉ lệ theo trung bình hình học để ảnh banner/chụp màn hình hẹp vẫn có nhiều ô vuông sắc nét
+      const refDim = Math.sqrt(src.width * src.height);
+      const scale = refDim / 900;
+      const effBlock = Math.max(6, Math.round(blockPx * Math.max(0.55, scale)));
       if (mosaicState.pixelCache.has(effBlock)) {
         return mosaicState.pixelCache.get(effBlock);
       }
-      // Thu nhỏ 2 bước tốc độ cao (<1ms kể cả ảnh 48MP), phá vỡ đường nét chữ mà không blur toàn ảnh gốc
+      // Thu nhỏ 2 bước tốc độ cao (<1ms kể cả ảnh 48MP) rồi lấy mảng màu từng ô để vẽ fillRect sắc cạnh trên mọi trình duyệt (kể cả Safari)
       const sw = Math.max(1, Math.ceil(src.width / effBlock));
       const sh = Math.max(1, Math.ceil(src.height / effBlock));
       const midW = Math.min(src.width, sw * 2);
@@ -6426,8 +6428,30 @@
       tctx.imageSmoothingEnabled = true;
       tctx.drawImage(mid, 0, 0, sw, sh);
 
-      mosaicState.pixelCache.set(effBlock, tiny);
-      return tiny;
+      const grid = {
+        sw,
+        sh,
+        effBlock,
+        data: tctx.getImageData(0, 0, sw, sh).data
+      };
+      mosaicState.pixelCache.set(effBlock, grid);
+      return grid;
+    }
+
+    function fillCrispPixelGridRegion(targetCtx, grid, regionX, regionY, regionW, regionH, offsetX = 0, offsetY = 0) {
+      const { sw, sh, effBlock, data } = grid;
+      const col0 = Math.max(0, Math.floor(regionX / effBlock));
+      const row0 = Math.max(0, Math.floor(regionY / effBlock));
+      const col1 = Math.min(sw - 1, Math.floor((regionX + regionW) / effBlock));
+      const row1 = Math.min(sh - 1, Math.floor((regionY + regionH) / effBlock));
+      for (let r = row0; r <= row1; r++) {
+        const y = r * effBlock - offsetY;
+        for (let c = col0; c <= col1; c++) {
+          const idx = (r * sw + c) * 4;
+          targetCtx.fillStyle = `rgb(${data[idx]},${data[idx + 1]},${data[idx + 2]})`;
+          targetCtx.fillRect(c * effBlock - offsetX, y, effBlock, effBlock);
+        }
+      }
     }
 
     function getBlurredCanvas(blockPx) {
@@ -6488,10 +6512,10 @@
         return;
       }
 
-      const layer = style === 'blur' ? getBlurredCanvas(op.blockSize) : getPixelatedCanvas(op.blockSize);
-      if (!layer) return;
-      const sxRatio = layer.width / src.width;
-      const syRatio = layer.height / src.height;
+      const isBlur = (style === 'blur');
+      const blurLayer = isBlur ? getBlurredCanvas(op.blockSize) : null;
+      const pixelGrid = isBlur ? null : getPixelGrid(op.blockSize);
+      if (isBlur ? !blurLayer : !pixelGrid) return;
 
       if (op.type === 'box') {
         const x = Math.max(0, Math.min(op.x1, op.x2));
@@ -6502,12 +6526,21 @@
         const h = y2 - y;
         if (w < 2 || h < 2) return;
         ctx.save();
-        ctx.imageSmoothingEnabled = (style === 'blur');
-        ctx.drawImage(
-          layer,
-          x * sxRatio, y * syRatio, w * sxRatio, h * syRatio,
-          x, y, w, h
-        );
+        ctx.beginPath();
+        ctx.rect(x, y, w, h);
+        ctx.clip();
+        if (isBlur) {
+          const sxRatio = blurLayer.width / src.width;
+          const syRatio = blurLayer.height / src.height;
+          ctx.imageSmoothingEnabled = true;
+          ctx.drawImage(
+            blurLayer,
+            x * sxRatio, y * syRatio, w * sxRatio, h * syRatio,
+            x, y, w, h
+          );
+        } else {
+          fillCrispPixelGridRegion(ctx, pixelGrid, x, y, w, h, 0, 0);
+        }
         ctx.restore();
       } else if (op.type === 'brush' && op.points.length > 0) {
         // Chỉ cấp phát & composite trong đúng vùng bounding box của nét cọ
@@ -6558,12 +6591,18 @@
           mctx.stroke();
         }
         mctx.globalCompositeOperation = 'source-in';
-        mctx.imageSmoothingEnabled = (style === 'blur');
-        mctx.drawImage(
-          layer,
-          bx * sxRatio, by * syRatio, bw * sxRatio, bh * syRatio,
-          0, 0, bw, bh
-        );
+        if (isBlur) {
+          const sxRatio = blurLayer.width / src.width;
+          const syRatio = blurLayer.height / src.height;
+          mctx.imageSmoothingEnabled = true;
+          mctx.drawImage(
+            blurLayer,
+            bx * sxRatio, by * syRatio, bw * sxRatio, bh * syRatio,
+            0, 0, bw, bh
+          );
+        } else {
+          fillCrispPixelGridRegion(mctx, pixelGrid, bx, by, bw, bh, bx, by);
+        }
         mctx.restore();
         ctx.drawImage(mask, bx, by);
       }
@@ -8192,10 +8231,22 @@
             vcScratchCtx.fillStyle = '#334155';
             vcScratchCtx.fillRect(0, 0, cols, rows);
           }
+          // Vẽ trực tiếp từng ô vuông màu sắc cạnh (tránh WebKit/Safari nội suy mịn khi phóng ảnh nhỏ)
+          const cellData = vcScratchCtx.getImageData(0, 0, cols, rows).data;
+          const cellW = pw / cols;
+          const cellH = ph / rows;
           ctx.save();
-          ctx.imageSmoothingEnabled = false;
-          ctx.drawImage(vcScratchCanvas, 0, 0, cols, rows, px, py, pw, ph);
-          ctx.imageSmoothingEnabled = true;
+          for (let r = 0; r < rows; r++) {
+            const cy = py + Math.floor(r * cellH);
+            const ch = Math.ceil((r + 1) * cellH) - Math.floor(r * cellH);
+            for (let c = 0; c < cols; c++) {
+              const idx = (r * cols + c) * 4;
+              const cx = px + Math.floor(c * cellW);
+              const cw = Math.ceil((c + 1) * cellW) - Math.floor(c * cellW);
+              ctx.fillStyle = `rgb(${cellData[idx]},${cellData[idx + 1]},${cellData[idx + 2]})`;
+              ctx.fillRect(cx, cy, cw, ch);
+            }
+          }
           ctx.restore();
         }
 
