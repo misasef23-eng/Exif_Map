@@ -3888,6 +3888,18 @@
       return fetch(url, { ...options, headers });
     }
 
+    // Nhịp tim gia hạn sliding cookie 60 phút (chạy cả khi tab ẩn và ngay khi quay lại tab)
+    if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+      const keepSessionAlive = () => {
+        if (!getApiToken()) return;
+        apiFetch('/api/capabilities').catch(() => {});
+      };
+      setInterval(keepSessionAlive, 10 * 60 * 1000);
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') keepSessionAlive();
+      });
+    }
+
     window.__saveMetadataToRustServer = async function (orig, patchPayload) {
       if (!orig || !orig.id || !isRustServerPhoto(orig)) {
         return false;

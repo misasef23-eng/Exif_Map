@@ -37,14 +37,14 @@
 * **Đặt tên tệp tùy chỉnh, Copy ảnh kèm EXIF & Che mờ Pixel (Mosaic):** Đặt tên tệp tùy ý trước khi tải/lưu bản sao, sao chép tệp ảnh giữ nguyên 100% EXIF vào clipboard hệ điều hành (macOS/Windows/Linux) và vẽ hiệu ứng che mờ ô vuông (cọ tự do hoặc khung chữ nhật, chỉnh kích thước ô pixel, hoàn tác, tùy chọn giữ/xóa EXIF).
 * **Xuất chuẩn GeoJSON (RFC 7946):** Xem trước mã JSON, sao chép nhanh hoặc tải tệp `exif_map.geojson` theo đúng thứ tự tọa độ `[kinh_độ, vĩ_độ]` (kèm `độ_cao` và `ocr_text` nếu có).
 
-## Lưu ý đóng gói & biên dịch (v0.8.5)
+## Lưu ý đóng gói & biên dịch (v0.8.9)
 
 * Tên package trong `Cargo.toml` đã chuẩn hóa theo quy ước Rust thành `exif_map`, nên file biên dịch bản release sẽ là `target/release/exif_map` (thay vì `Exif_Map`).
 * Khi đẩy dự án lên Git, nên dùng `git` trên terminal (tránh dùng nút *Add files via upload* trên web GitHub vì Finder trên macOS mặc định ẩn tệp chấm `.gitignore`), chạy `cargo test` để tạo `Cargo.lock` và **commit kèm cả `.gitignore` lẫn `Cargo.lock`** để đảm bảo build tái lập và không đẩy nhầm `target/` hay ảnh bản sao.
 
 ## Yêu cầu hệ thống
 
-* **Rust & Cargo:** Phiên bản `1.75` trở lên (yêu cầu của `axum 0.8`).
+* **Rust & Cargo:** Phiên bản `1.88` trở lên (khuyến nghị dùng đúng phiên bản được pin trong `rust-toolchain.toml`).
 * **OCR hệ điều hành:**
   * **macOS:** Có sẵn Apple Vision + `swift` (cài Xcode Command Line Tools nếu chưa có: `xcode-select --install`).
   * **Windows:** Windows 10/11 có sẵn `Windows.Media.Ocr` qua PowerShell.
@@ -59,7 +59,7 @@ Exif_Map/
 ├── .gitignore        # Chặn commit nhầm cache OCR, /target và thư mục bản sao đầu ra
 ├── .github/workflows/ci.yml  # GitHub Actions 3 HĐH (Ubuntu, macOS, Windows) chạy cargo check, clippy & cargo test
 ├── LICENSE           # Giấy phép mã nguồn mở MIT
-├── Cargo.toml        # Khai báo package exif_map (v0.8.5, binary release: target/release/exif_map) và các crate phụ thuộc
+├── Cargo.toml        # Khai báo package exif_map (v0.8.9, binary release: target/release/exif_map) và các crate phụ thuộc
 ├── README.md         # Tài liệu hướng dẫn chi tiết
 ├── assets/
 │   ├── demo.jpg              # Ảnh minh họa giao diện bản đồ tổng quan Exif_Map
@@ -114,12 +114,12 @@ cargo test
 
 | Method | Endpoint | Mô tả |
 | :--- | :--- | :--- |
-| `GET` | `/` | Trả về giao diện Web UI (`web/index.html`) và cấp cookie phiên media `exif_map_session` (`HttpOnly; SameSite=Strict; Path=/api/`). |
+| `GET` | `/` | Trả về giao diện Web UI (`web/index.html`) sau khi xác thực mã `?boot=` dùng 1 lần (hiệu lực 120 giây; nhấn `Enter` trong Terminal để cấp lại mà không mất cache RAM) hoặc cookie UI; đồng thời cấp 2 cookie tách biệt: `exif_map_ui` (`HttpOnly; SameSite=Strict; Path=/; Max-Age=3600`) và `exif_map_session` (`HttpOnly; SameSite=Strict; Path=/api/; Max-Age=3600`). |
 | `POST` | `/api/scan` | Nhận JSON `{ "folder": "/duong/dan" }`, quét EXIF có giới hạn tài nguyên (chống quá tải RAM/CPU, không sửa file gốc), nạp OCR từ cache và trả header `X-Exif-Map-Exiftool`, `X-Exif-Map-Scan-Truncated`, `X-Exif-Map-Scan-Max-Files`, `X-Exif-Map-Scan-Skipped-Oversize`. |
 | `POST` | `/api/ocr/start` | Khởi chạy tác vụ nền quét OCR hệ điều hành tuần tự từng ảnh (tự lưu định kỳ mỗi 25 ảnh hoặc 5 giây khi bật lưu đĩa mã hóa). |
 | `POST` | `/api/ocr/stop` | Dừng mềm tác vụ OCR đang chạy sau ảnh hiện tại mà **không** xóa các kết quả đã nhận diện hay cache RAM/đĩa. |
 | `GET` | `/api/ocr/status` | Trả về tiến độ quét OCR (`running`, `stopped`, `done`, `total`, `fromCache`, `errors`) kèm danh sách ảnh đã cập nhật `ocrText`. |
-| `GET` | `/api/capabilities` | Trả về trạng thái công cụ hệ thống (`exiftoolAvailable`, `ffmpegAvailable`, `exiftoolWarning`, `os`, `localOnly`) — yêu cầu `X-Exif-Map-Token`. |
+| `GET` | `/api/capabilities` | Trả về trạng thái công cụ hệ thống (`exiftoolAvailable`, `ffmpegAvailable`, `exiftoolWarning`, `os`, `localOnly`, `rootScoped`) — yêu cầu `X-Exif-Map-Token`. |
 | `POST` | `/api/capabilities/refresh` | Làm mới ngay trạng thái `exiftool` (yêu cầu `>= 12.24`) và `ffmpeg` mà không cần khởi động lại server. |
 | `GET` | `/api/ocr/cache/status` | Trả về trạng thái chế độ cache OCR hiện tại (`memory` / `encrypted_disk`), số mục đã lưu, cờ `diskFileExists`, đường dẫn và phát hiện file cache cũ. |
 | `POST` | `/api/ocr/cache/mode` | Bật/tắt chế độ lưu đĩa mã hóa AEAD (`{ "persist": true|false, "removeDisk": true|false }`, yêu cầu `X-Exif-Map-Token`). |
@@ -168,8 +168,8 @@ cargo test
 
 ## Lưu ý
 
-* **Bảo mật cục bộ nhiều lớp & Tùy chọn Ngoại tuyến (v0.8.5):** Toàn bộ thư viện giao diện (`Tailwind CSS Play bundle`, `Leaflet 1.9.4`, `Lucide 0.460.0`) được đóng gói sẵn trong `web/vendor/` kèm kiểm tra SHA-256 trong CI và nhúng trực tiếp vào binary Rust (riêng bản đồ nền mặc định tải tile từ Esri `server.arcgisonline.com` và có thể chuyển sang bản đồ vector **Ngoại tuyến** 100% bất kỳ lúc nào). Máy chủ chỉ bind `127.0.0.1`, áp dụng `Content-Security-Policy` kèm `nonce`, `Referrer-Policy: no-referrer`, kiểm tra `Host`/`Origin`/`Sec-Fetch-Site`. Trang `/` yêu cầu mã khởi chạy `?boot=<256-bit>` **dùng 1 lần có thời hạn 120 giây** (tự xóa khỏi thanh địa chỉ sau khi nạp) hoặc cookie giao diện `exif_map_ui` (`HttpOnly; SameSite=Strict; Path=/; Max-Age=28800`), tách biệt hoàn toàn với cookie media `exif_map_session` (`Path=/api/; Max-Age=28800`) — cookie media không thể đọc lại `/` hay lấy token API. Hỗ trợ cờ `--root <thu_muc>` để giới hạn phạm vi đọc của server, `-protocol_whitelist file` cho `ffmpeg`/`ffprobe`, dò đường dẫn tuyệt đối chống PATH hijacking, và ẩn mặc định `path`/`ocr_text` khi xuất GeoJSON.
-* **Giới hạn tài nguyên quét thư mục (v0.7.9):** Để tránh treo CPU/RAM trên thư mục quá lớn, `/api/scan` và CLI áp dụng giới hạn mặc định: tối đa `10.000` ảnh (`EXIF_MAP_MAX_SCAN_FILES`), độ sâu thư mục `16` cấp (`EXIF_MAP_MAX_SCAN_DEPTH`), dung lượng tối đa mỗi ảnh `128 MiB` (`EXIF_MAP_MAX_IMAGE_BYTES`), và chặn chạy nhiều lệnh quét đè nhau cùng lúc (`429`). Khi chạm giới hạn, giao diện hiển thị cảnh báo rõ ràng thay vì âm thầm cắt bớt.
+* **Bảo mật cục bộ nhiều lớp & Tùy chọn Ngoại tuyến (v0.8.9):** Toàn bộ thư viện giao diện (`Tailwind CSS Play bundle`, `Leaflet 1.9.4`, `Lucide 0.460.0`) được đóng gói sẵn trong `web/vendor/` kèm kiểm tra SHA-256 trong CI và nhúng trực tiếp vào binary Rust (riêng bản đồ nền mặc định tải tile từ Esri `server.arcgisonline.com` và có thể chuyển sang bản đồ vector **Ngoại tuyến** 100% bất kỳ lúc nào). Máy chủ chỉ bind `127.0.0.1`, áp dụng `Content-Security-Policy` kèm `nonce`, `Referrer-Policy: no-referrer`, kiểm tra `Host`/`Origin`/`Sec-Fetch-Site`. Trang `/` yêu cầu mã khởi chạy `?boot=<256-bit>` **dùng 1 lần có thời hạn 120 giây** (tự xóa khỏi thanh địa chỉ sau khi nạp; có thể nhấn `Enter` trong cửa sổ Terminal — hoặc gửi `kill -USR1 <pid>` trên macOS/Linux khi chạy nền — để cấp lại link mới mà không cần khởi động lại hay mất cache OCR trên RAM) hoặc cookie giao diện `exif_map_ui` (`HttpOnly; SameSite=Strict; Path=/; Max-Age=3600`), tách biệt hoàn toàn với cookie media `exif_map_session` (`Path=/api/; Max-Age=3600`) — cookie media không thể đọc lại `/` hay lấy token API; cả 2 cookie tự động gia hạn trượt (sliding 60 phút) khi phiên làm việc còn tương tác API hợp lệ. Hỗ trợ cờ `--root <thu_muc>` để giới hạn phạm vi đọc của server, `-protocol_whitelist file` cho `ffmpeg`/`ffprobe`, dò đường dẫn tuyệt đối chống PATH hijacking, và ẩn mặc định `path`/`ocr_text` khi xuất GeoJSON.
+* **Giới hạn tài nguyên quét thư mục (v0.8.9):** Để tránh treo CPU/RAM trên thư mục quá lớn, `/api/scan` và CLI áp dụng giới hạn mặc định: tối đa `10.000` ảnh (`EXIF_MAP_MAX_SCAN_FILES`), độ sâu thư mục `16` cấp (`EXIF_MAP_MAX_SCAN_DEPTH`), dung lượng tối đa mỗi ảnh `128 MiB` (`EXIF_MAP_MAX_IMAGE_BYTES`), và chặn chạy nhiều lệnh quét đè nhau cùng lúc (`429`). Riêng `/api/video/strip` chạy quét trong `spawn_blocking` với ngưỡng mặc định `2.000` video (`EXIF_MAP_MAX_SCAN_VIDEOS`) kèm ngân sách đếm thêm tối đa `5 giây` sau khi chạm ngưỡng để ước lượng số tệp còn lại mà không làm treo server. Khi chạm giới hạn ảnh hoặc video, giao diện hiển thị cảnh báo rõ ràng kèm số tệp chưa xử lý thay vì âm thầm cắt bớt.
 * **Quyền riêng tư thư mục & tệp đầu ra `0700`/`0600` trên Unix (v0.7.9):** Thư mục đầu ra `exif_map_clean/` và `exif_map_edited/` được tạo với quyền `0700` (chống symlink), mọi tệp bản sao ảnh/video mới và tệp GeoJSON xuất từ CLI được siết quyền `0600` trên macOS/Linux (tự bỏ qua mềm nếu lưu lên ổ đĩa không hỗ trợ POSIX như FAT32/exFAT).
 * **Tệp tạm Clipboard & Xóa sạch khi tắt server:** Khi dùng chức năng **Copy ảnh** cho tệp kéo thả trên trình duyệt (`/api/clipboard/copy-file`), hệ điều hành cần một tệp tạm cục bộ để dán nguyên tệp ảnh kèm EXIF; ứng dụng lưu vào thư mục ngẫu nhiên riêng từng phiên quyền `0700` (tệp `0600`), tự xóa tệp trước đó khi copy tệp mới, tự dọn thư mục cũ `exif_map_clipboard` lúc khởi động và xóa sạch toàn bộ khi tắt server (`Ctrl+C`).
 * **Phiên bản `exiftool` tối thiểu & chống lặp thư mục đầu ra:** Ứng dụng chỉ chấp nhận `exiftool >= 12.24` (từ chối bản cũ có lỗ hổng RCE `CVE-2021-22204`), đặt giới hạn thời gian (timeout) cho mọi tiến trình ngoài (`exiftool`, `ffmpeg`, `ffprobe`, OCR), chống ghi qua symlink vào `exif_map_clean/` & `exif_map_edited/`, và tự động bỏ qua 2 thư mục đầu ra này khi quét lại ảnh.

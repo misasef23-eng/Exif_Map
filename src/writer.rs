@@ -319,7 +319,6 @@ fn is_executable_file(path: &Path) -> bool {
 
 /// Tìm đường dẫn tuyệt đối của binary trong `PATH`, bỏ qua mọi thư mục tương đối (như `.`)
 /// để chống PATH hijacking khi chạy trong thư mục không tin cậy.
-/// Tìm đường dẫn tuyệt đối của binary trong `PATH` hiện tại, bỏ qua mọi thư mục tương đối (như `.`).
 pub(crate) fn resolve_trusted_executable(program: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     resolve_executable_in_path_from(program, &path_var)
@@ -614,7 +613,7 @@ fn verify_isobmff_image_no_exif(path: &Path) -> Result<(), String> {
 
         match &box_type {
             b"ftyp" => {
-                if payload_len < 8 || payload_len > 4096 {
+                if !(8..=4096).contains(&payload_len) {
                     return Err("Hộp ftyp của ảnh HEIF/AVIF không hợp lệ.".to_string());
                 }
                 let mut ftyp_data = vec![0u8; payload_len as usize];
@@ -625,7 +624,7 @@ fn verify_isobmff_image_no_exif(path: &Path) -> Result<(), String> {
                 if is_isobmff_image_brand(&ftyp_data[0..4]) {
                     saw_image_ftyp = true;
                 }
-                for chunk in ftyp_data[8..].chunks_exact(4) {
+                for chunk in ftyp_data[8..].as_chunks::<4>().0 {
                     if is_isobmff_image_brand(chunk) {
                         saw_image_ftyp = true;
                     }
@@ -1127,6 +1126,7 @@ fn verify_jpeg_segments_clean(path: &Path) -> Result<(), String> {
 }
 
 /// Xóa metadata JPEG theo hướng WHITELIST nghiêm ngặt:
+///
 /// - Giữ: SOI, APP0 JFIF chuẩn 14 byte (cắt sạch thumbnail nhúng & bỏ JFXX), APP14 Adobe chuẩn 12 byte,
 ///   APP2 ICC_PROFILE (nếu `keep_icc == true`), các marker cấu trúc ảnh, SOS, EOI.
 /// - Bảo toàn duy nhất thẻ Orientation (2..=8) bằng phân đoạn APP1 tổng hợp 36 byte (0 byte từ file gốc)
@@ -1864,7 +1864,7 @@ fn read_mp4_box_header<S: Read + Seek>(
             .read_exact(&mut ext_hdr)
             .map_err(|e| format!("Không thể đọc kích thước 64-bit của hộp MP4/MOV: {e}"))?;
         let size64 = u64::from_be_bytes(ext_hdr);
-        if size64 < 16 || size64 > end - offset {
+        if !(16..=end - offset).contains(&size64) {
             return Err("Kích thước 64-bit của hộp MP4/MOV không hợp lệ.".to_string());
         }
         Ok((size64, box_type, 16))
@@ -1872,7 +1872,7 @@ fn read_mp4_box_header<S: Read + Seek>(
         Ok((end - offset, box_type, 8))
     } else {
         let size = size32 as u64;
-        if size < 8 || size > end - offset {
+        if !(8..=end - offset).contains(&size) {
             return Err(format!(
                 "Kích thước hộp '{}' không hợp lệ ({size} byte).",
                 format_box_name(&box_type)
@@ -2242,12 +2242,11 @@ pub fn inspect_video_metadata(path: &Path) -> Result<VideoMetadataSummary, Strin
     Ok(summary)
 }
 
-/// Xóa sạch metadata của video không làm giảm chất lượng (lossless) và lưu bản sao mới vào `exif_map_clean/`.
-/// - Tầng 1: `ffmpeg` remux không nén lại (`-map 0:v? -map 0:a? -map 0:s? -map_metadata -1 -map_chapters -1 -fflags +bitexact -c copy`), cắt bỏ cả track timecode/GPS ẩn (`tmcd`, `gpmd`).
-/// - Tầng 2 (khi chưa cài `ffmpeg`): Bộ xử lý ISO-BMFF thuần Rust cho MP4/MOV/M4V/3GP (vô hiệu hóa hộp `udta`/`meta`/`uuid`/`XMP_`/`©*` thành `free` toàn byte 0 và đặt thời gian về 0).
-/// File gốc luôn giữ nguyên 100%, không bao giờ bị ghi đè.
-/// Hậu kiểm bắt buộc (fail-closed) cho bản sao video sạch:
-/// kiểm tra lại GPS, hộp metadata, dấu thời gian tạo và track telemetry ẩn (`gpmd`, `mebx`, `tmcd`...).
+/// Hậu kiểm bắt buộc (fail-closed) cho bản sao video sạch trong `exif_map_clean/`.
+///
+/// Kiểm tra lại GPS, hộp metadata, dấu thời gian tạo và track telemetry ẩn (`gpmd`, `mebx`, `tmcd`...)
+/// sau cả 2 tầng xử lý (`ffmpeg` remux lossless hoặc bộ xử lý ISO-BMFF thuần Rust).
+/// File gốc luôn được giữ nguyên 100%, không bao giờ bị ghi đè.
 pub fn verify_video_clean(path: &Path) -> Result<(), String> {
     let summary = inspect_video_metadata(path)?;
     let mut issues = Vec::new();
@@ -2276,14 +2275,6 @@ pub fn verify_video_clean(path: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-#[cfg(test)]
-pub fn strip_video_metadata_copy(
-    src_path: &Path,
-    custom_name: Option<&str>,
-) -> Result<StripResult, String> {
-    strip_video_metadata_copy_with_options(src_path, custom_name, false)
 }
 
 pub fn strip_video_metadata_copy_with_options(

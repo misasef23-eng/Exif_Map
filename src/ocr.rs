@@ -450,10 +450,10 @@ fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
     }
     let bytes = trimmed.as_bytes();
     let mut out = [0u8; 32];
-    for i in 0..32 {
-        let hi = (bytes[i * 2] as char).to_digit(16)? as u8;
-        let lo = (bytes[i * 2 + 1] as char).to_digit(16)? as u8;
-        out[i] = (hi << 4) | lo;
+    for (dst, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        let hi = (pair[0] as char).to_digit(16)? as u8;
+        let lo = (pair[1] as char).to_digit(16)? as u8;
+        *dst = (hi << 4) | lo;
     }
     Some(out)
 }

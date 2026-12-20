@@ -41,7 +41,8 @@ const CSP_NONCE_PLACEHOLDER: &str = "__EXIF_MAP_CSP_NONCE__";
 const UI_SESSION_COOKIE_NAME: &str = "exif_map_ui";
 const MEDIA_SESSION_COOKIE_NAME: &str = "exif_map_session";
 const BOOT_SECRET_TTL: Duration = Duration::from_secs(120);
-const SESSION_COOKIE_MAX_AGE_SECS: u64 = 8 * 60 * 60;
+const SESSION_COOKIE_MAX_AGE_SECS: u64 = 60 * 60;
+const VIDEO_TRUNCATION_COUNT_BUDGET: Duration = Duration::from_secs(5);
 const CLIPBOARD_TEMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 // Giới hạn tài nguyên quét thư mục mặc định chống treo CPU/RAM trên thư mục quá lớn (đổi được qua biến môi trường).
 const DEFAULT_MAX_SCAN_FILES: usize = 10_000;
@@ -105,13 +106,79 @@ impl Drop for AtomicFlagResetGuard {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BootConsumeOutcome {
+    Valid,
+    Invalid,
+    AlreadyUsed,
+    Expired,
+}
+
+struct BootStateInner {
+    secret: String,
+    issued_at: Instant,
+    used: bool,
+}
+
+#[derive(Clone)]
+struct BootState {
+    inner: Arc<Mutex<BootStateInner>>,
+}
+
+impl BootState {
+    fn new(secret: String) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(BootStateInner {
+                secret,
+                issued_at: Instant::now(),
+                used: false,
+            })),
+        }
+    }
+
+    fn current_secret(&self) -> String {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.secret.clone()
+    }
+
+    fn reset_clock(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.issued_at = Instant::now();
+    }
+
+    fn reissue(&self) -> String {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let next = generate_random_token();
+        guard.secret = next.clone();
+        guard.issued_at = Instant::now();
+        guard.used = false;
+        next
+    }
+
+    fn try_consume(&self, provided: Option<&str>, ttl: Duration) -> BootConsumeOutcome {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = provided
+            .map(|b| constant_time_eq(b.as_bytes(), guard.secret.as_bytes()))
+            .unwrap_or(false);
+        if !matches {
+            return BootConsumeOutcome::Invalid;
+        }
+        if guard.issued_at.elapsed() > ttl {
+            return BootConsumeOutcome::Expired;
+        }
+        if guard.used {
+            return BootConsumeOutcome::AlreadyUsed;
+        }
+        guard.used = true;
+        BootConsumeOutcome::Valid
+    }
+}
+
 #[derive(Clone)]
 struct SecurityConfig {
     port: u16,
     token: String,
-    boot_secret: String,
-    boot_used: Arc<AtomicBool>,
-    boot_created_at: Instant,
+    boot: BootState,
     ui_cookie_token: String,
     media_cookie_token: String,
     csp_nonce: String,
@@ -175,9 +242,7 @@ impl AppState {
             security: SecurityConfig {
                 port,
                 token,
-                boot_secret,
-                boot_used: Arc::new(AtomicBool::new(false)),
-                boot_created_at: Instant::now(),
+                boot: BootState::new(boot_secret),
                 ui_cookie_token,
                 media_cookie_token,
                 csp_nonce,
@@ -475,12 +540,13 @@ fn extract_cookie_value<'a>(req: &'a Request, cookie_name: &str) -> Option<&'a s
 }
 
 /// Middleware bảo vệ toàn bộ route `/api/*` (100% có xác thực phiên, không còn ngoại lệ mở):
-/// a) Kiểm tra Host (chống DNS rebinding).
-/// b) Kiểm tra Origin & Sec-Fetch-Site: cross-site (chống CSRF).
-/// c) Mọi API ghi và mọi API JSON GET bắt buộc `X-Exif-Map-Token` (constant-time);
-///    riêng GET/HEAD tài nguyên media (`/api/photo/{id}`, `.../download`) chấp nhận `X-Exif-Map-Token`
-///    HOẶC cookie phiên `exif_map_session` (`HttpOnly; SameSite=Strict; Path=/api/`) do `/` cấp.
-/// d) Gắn X-Content-Type-Options: nosniff và Cache-Control: no-store.
+///
+/// - Kiểm tra `Host` (chống DNS rebinding).
+/// - Kiểm tra `Origin` và `Sec-Fetch-Site: cross-site` (chống CSRF).
+/// - Mọi API ghi và mọi API JSON GET bắt buộc `X-Exif-Map-Token` (constant-time);
+///   riêng GET/HEAD tài nguyên media (`/api/photo/{id}`, `.../download`) chấp nhận `X-Exif-Map-Token`
+///   HOẶC cookie phiên `exif_map_session` (`HttpOnly; SameSite=Strict; Path=/api/`) do `/` cấp.
+/// - Gắn `X-Content-Type-Options: nosniff` và `Cache-Control: no-store`.
 async fn api_security_middleware(
     State(sec): State<SecurityConfig>,
     req: Request,
@@ -572,8 +638,37 @@ async fn api_security_middleware(
         );
     }
 
-    let resp = next.run(req).await;
-    apply_api_security_headers(resp)
+    let mut resp = apply_api_security_headers(next.run(req).await);
+    // Sliding session cookie: gia hạn 60 phút cho phiên đang hoạt động.
+    // Request có X-Exif-Map-Token hợp lệ được gia hạn cả 2 cookie (UI + media);
+    // request chỉ có cookie media chỉ gia hạn riêng cookie media (không bao giờ cấp exif_map_ui).
+    if has_valid_header_token {
+        append_session_cookie(&mut resp, &build_ui_session_cookie(&sec));
+        append_session_cookie(&mut resp, &build_media_session_cookie(&sec));
+    } else if is_direct_media_read {
+        append_session_cookie(&mut resp, &build_media_session_cookie(&sec));
+    }
+    resp
+}
+
+fn build_ui_session_cookie(sec: &SecurityConfig) -> String {
+    format!(
+        "{UI_SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_COOKIE_MAX_AGE_SECS}",
+        sec.ui_cookie_token
+    )
+}
+
+fn build_media_session_cookie(sec: &SecurityConfig) -> String {
+    format!(
+        "{MEDIA_SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/api/; Max-Age={SESSION_COOKIE_MAX_AGE_SECS}",
+        sec.media_cookie_token
+    )
+}
+
+fn append_session_cookie(resp: &mut Response, cookie_val: &str) {
+    if let Ok(v) = HeaderValue::from_str(cookie_val) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
 }
 
 fn build_router(state: AppState) -> Router {
@@ -853,7 +948,7 @@ async fn main() {
     let session_clip_dir = state.clipboard_temp_dir.clone();
     cleanup_stale_clipboard_dirs(&session_clip_dir);
 
-    let boot_secret = state.security.boot_secret.clone();
+    let boot_state = state.security.boot.clone();
     let app = build_router(state);
 
     let addr = format!("127.0.0.1:{port}");
@@ -861,13 +956,89 @@ async fn main() {
         .await
         .expect("Không thể mở cổng local server");
 
+    // Chỉ bắt đầu tính đồng hồ TTL 120 giây SAU KHI cổng đã bind sẵn sàng
+    boot_state.reset_clock();
+    let boot_secret = boot_state.current_secret();
     let launch_url = format!("http://{addr}/?boot={boot_secret}");
     eprintln!("Exif_Map Web UI (không sửa file gốc) đang chạy tại: {launch_url}");
     if let Some(ref root) = allowed_root {
         eprintln!("Giới hạn phạm vi truy cập (--root): {}", root.display());
     }
     eprintln!("(Giữ bí mật liên kết ?boot=... này trên máy dùng chung; trình duyệt sẽ tự ẩn mã khỏi thanh địa chỉ sau khi mở.)");
+    // Trên Unix: đăng ký SIGUSR1 đồng bộ TRƯỚC khi in hướng dẫn (tránh race SIGUSR1 giết tiến trình)
+    #[cfg(unix)]
+    let sigusr1_ready = {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::user_defined1()) {
+            Ok(mut sigusr1) => {
+                let boot_for_sig = boot_state.clone();
+                let addr_for_sig = addr.clone();
+                tokio::spawn(async move {
+                    while sigusr1.recv().await.is_some() {
+                        let new_secret = boot_for_sig.reissue();
+                        eprintln!(
+                            "[SIGUSR1] Link đăng nhập mới (dùng 1 lần, hiệu lực {} giây): http://{addr_for_sig}/?boot={new_secret}",
+                            BOOT_SECRET_TTL.as_secs()
+                        );
+                    }
+                });
+                true
+            }
+            Err(_) => false,
+        }
+    };
+
+    #[cfg(unix)]
+    if sigusr1_ready {
+        eprintln!(
+            "Mẹo: Nhấn [Enter] trong cửa sổ Terminal này (hoặc gửi `kill -USR1 {}` khi chạy nền) để cấp link ?boot=... mới mà không mất cache OCR trên RAM.",
+            process::id()
+        );
+    } else {
+        eprintln!("Mẹo: Nhấn [Enter] trong cửa sổ Terminal này bất cứ lúc nào để cấp link ?boot=... mới (không cần tắt server, không mất cache OCR trên RAM).");
+    }
+    #[cfg(not(unix))]
+    eprintln!("Mẹo: Nhấn [Enter] trong cửa sổ Terminal này bất cứ lúc nào để cấp link ?boot=... mới (không cần tắt server, không mất cache OCR trên RAM).");
     eprintln!("Nhấn Ctrl+C để dừng server.");
+
+    // Cho phép cấp lại mã ?boot= dùng 1 lần từ Terminal nếu mở nhầm trình duyệt / hết hạn 120s / bị chặn cookie
+    let boot_for_stdin = boot_state.clone();
+    let addr_for_stdin = addr.clone();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut line = String::new();
+        let mut read_any = false;
+        loop {
+            line.clear();
+            match stdin.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    if !read_any {
+                        #[cfg(unix)]
+                        if sigusr1_ready {
+                            eprintln!(
+                                "Lưu ý: stdin không tương tác (đang chạy nền/detach). Khi cần link ?boot=... mới, hãy chạy: kill -USR1 {}",
+                                process::id()
+                            );
+                        } else {
+                            eprintln!("Lưu ý: stdin không tương tác — nhấn Enter để cấp link ?boot=... mới không khả dụng trong phiên này.");
+                        }
+                        #[cfg(not(unix))]
+                        eprintln!("Lưu ý: stdin không tương tác — nhấn Enter để cấp link ?boot=... mới không khả dụng trong phiên này.");
+                    }
+                    break;
+                }
+                Ok(_) => {
+                    read_any = true;
+                    let new_secret = boot_for_stdin.reissue();
+                    eprintln!(
+                        "Link đăng nhập mới (dùng 1 lần, hiệu lực {} giây): http://{addr_for_stdin}/?boot={new_secret}",
+                        BOOT_SECRET_TTL.as_secs()
+                    );
+                }
+            }
+        }
+    });
+
     if !no_open {
         open_url_in_default_browser(&launch_url);
     }
@@ -967,6 +1138,94 @@ fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
+fn current_exe_stem_lower() -> Option<String> {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()))
+        .filter(|s| s.len() >= 3)
+}
+
+fn matches_exif_map_process_name(text: &str, exe_stem_lower: Option<&str>) -> bool {
+    let lc = text.to_ascii_lowercase();
+    lc.contains("exif_map") || exe_stem_lower.map(|stem| lc.contains(stem)).unwrap_or(false)
+}
+
+fn is_pid_likely_exif_map(pid: u32) -> bool {
+    let exe_stem = current_exe_stem_lower();
+    #[cfg(target_os = "linux")]
+    {
+        if let (Ok(proc_exe), Ok(curr_exe)) = (
+            fs::read_link(format!("/proc/{pid}/exe")),
+            env::current_exe(),
+        ) {
+            if proc_exe == curr_exe {
+                return true;
+            }
+            if let (Ok(c1), Ok(c2)) = (fs::canonicalize(&proc_exe), fs::canonicalize(&curr_exe)) {
+                if c1 == c2 {
+                    return true;
+                }
+            }
+            let proc_str = proc_exe.to_string_lossy();
+            let curr_str = curr_exe.to_string_lossy();
+            if proc_str.strip_suffix(" (deleted)") == Some(curr_str.as_ref()) {
+                return true;
+            }
+        }
+        if let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) {
+            return matches_exif_map_process_name(&comm, exe_stem.as_deref());
+        }
+        if let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) {
+            return matches_exif_map_process_name(
+                &String::from_utf8_lossy(&cmdline),
+                exe_stem.as_deref(),
+            );
+        }
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let ps_bin = writer::resolve_trusted_executable("ps")
+            .unwrap_or_else(|| PathBuf::from("/bin/ps"));
+        match process::Command::new(&ps_bin)
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .stdin(process::Stdio::null())
+            .stderr(process::Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => matches_exif_map_process_name(
+                &String::from_utf8_lossy(&out.stdout),
+                exe_stem.as_deref(),
+            ),
+            _ => true,
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let Some(tasklist_bin) = writer::resolve_trusted_executable("tasklist") else {
+            return true;
+        };
+        let filter = format!("PID eq {pid}");
+        match process::Command::new(&tasklist_bin)
+            .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+            .stdin(process::Stdio::null())
+            .stderr(process::Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => matches_exif_map_process_name(
+                &String::from_utf8_lossy(&out.stdout),
+                exe_stem.as_deref(),
+            ),
+            _ => true,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (pid, exe_stem);
+        true
+    }
+}
+
 fn cleanup_stale_clipboard_dirs(current_session_dir: &Path) {
     let temp_dir = env::temp_dir();
     if let Ok(entries) = fs::read_dir(&temp_dir) {
@@ -987,19 +1246,20 @@ fn cleanup_stale_clipboard_dirs(current_session_dir: &Path) {
             if !meta.is_dir() || meta.file_type().is_symlink() {
                 continue;
             }
-            // Dự phòng chống PID reuse sau reboot: thư mục tạm quá 24 giờ luôn được dọn sạch
             let is_expired = meta
                 .modified()
                 .ok()
                 .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
                 .map(|age| age >= CLIPBOARD_TEMP_MAX_AGE)
                 .unwrap_or(false);
-            if !is_expired {
-                if let Some(pid) = parse_clipboard_dir_pid(&name) {
-                    if is_pid_alive(pid) {
-                        continue;
-                    }
+            // Nếu PID còn sống: giữ lại nếu chưa quá 24h HOẶC đúng là tiến trình exif_map đang chạy lâu;
+            // nếu quá 24h mà PID bị tiến trình khác tái sử dụng sau reboot -> dọn sạch.
+            if let Some(pid) = parse_clipboard_dir_pid(&name) {
+                if is_pid_alive(pid) && (!is_expired || is_pid_likely_exif_map(pid)) {
+                    continue;
                 }
+            } else if !is_expired {
+                continue;
             }
             let _ = fs::remove_dir_all(&path);
         }
@@ -1058,27 +1318,22 @@ async fn serve_index(
         .unwrap_or(false);
 
     if !has_valid_ui_cookie {
-        let boot_matches = query
+        let outcome = state
+            .security
             .boot
-            .as_deref()
-            .map(|b| constant_time_eq(b.as_bytes(), state.security.boot_secret.as_bytes()))
-            .unwrap_or(false);
-        let within_ttl = state.security.boot_created_at.elapsed() <= BOOT_SECRET_TTL;
-        let consumed_now = boot_matches
-            && within_ttl
-            && state
-                .security
-                .boot_used
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok();
+            .try_consume(query.boot.as_deref(), BOOT_SECRET_TTL);
 
-        if !consumed_now {
-            let reason = if boot_matches && !within_ttl {
-                "Liên kết khởi chạy <code>?boot=...</code> đã hết hạn (quá 120 giây). Hãy khởi động lại server trong Terminal để nhận liên kết mới."
-            } else if boot_matches {
-                "Liên kết khởi chạy <code>?boot=...</code> là mã dùng một lần và đã được sử dụng. Hãy mở tab trình duyệt đã xác thực hoặc khởi động lại server."
-            } else {
-                "Để bảo vệ dữ liệu trên máy dùng chung, Exif_Map chỉ cấp phiên truy cập thông qua liên kết khởi chạy dùng 1 lần <code>?boot=...</code> in trong cửa sổ Terminal khi khởi động server."
+        if outcome != BootConsumeOutcome::Valid {
+            let reason = match outcome {
+                BootConsumeOutcome::Expired => {
+                    "Liên kết khởi chạy <code>?boot=...</code> đã hết hạn (quá 120 giây). Hãy nhấn <b>Enter</b> trong cửa sổ Terminal đang chạy server — hoặc chạy <code>kill -USR1 &lt;pid&gt;</code> trên macOS/Linux nếu chạy nền — để nhận liên kết mới (không mất cache OCR trên RAM)."
+                }
+                BootConsumeOutcome::AlreadyUsed => {
+                    "Liên kết khởi chạy <code>?boot=...</code> là mã dùng một lần và đã được sử dụng. Hãy mở tab trình duyệt đã xác thực, hoặc nhấn <b>Enter</b> trong Terminal (hoặc <code>kill -USR1 &lt;pid&gt;</code> khi chạy nền) để cấp liên kết mới."
+                }
+                BootConsumeOutcome::Invalid | BootConsumeOutcome::Valid => {
+                    "Để bảo vệ dữ liệu trên máy dùng chung, Exif_Map chỉ cấp phiên truy cập thông qua liên kết khởi chạy dùng 1 lần <code>?boot=...</code> in trong cửa sổ Terminal (nhấn <b>Enter</b> trong Terminal hoặc gửi <code>kill -USR1 &lt;pid&gt;</code> khi chạy nền để cấp link mới)."
+                }
             };
             return (
                 StatusCode::FORBIDDEN,
@@ -1103,14 +1358,8 @@ async fn serve_index(
         "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://server.arcgisonline.com; media-src 'self' blob: data:; connect-src 'self' blob: data:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     );
     // Tách biệt 2 cookie: exif_map_ui (Path=/) chỉ dùng tải lại trang /, exif_map_session (Path=/api/) chỉ mở route media
-    let ui_cookie = format!(
-        "{UI_SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_COOKIE_MAX_AGE_SECS}",
-        state.security.ui_cookie_token
-    );
-    let media_cookie = format!(
-        "{MEDIA_SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/api/; Max-Age={SESSION_COOKIE_MAX_AGE_SECS}",
-        state.security.media_cookie_token
-    );
+    let ui_cookie = build_ui_session_cookie(&state.security);
+    let media_cookie = build_media_session_cookie(&state.security);
     let mut resp = (
         [
             (header::CACHE_CONTROL, "no-store".to_string()),
@@ -1121,12 +1370,8 @@ async fn serve_index(
         Html(rendered),
     )
         .into_response();
-    if let Ok(v) = HeaderValue::from_str(&ui_cookie) {
-        resp.headers_mut().append(header::SET_COOKIE, v);
-    }
-    if let Ok(v) = HeaderValue::from_str(&media_cookie) {
-        resp.headers_mut().append(header::SET_COOKIE, v);
-    }
+    append_session_cookie(&mut resp, &ui_cookie);
+    append_session_cookie(&mut resp, &media_cookie);
     resp
 }
 
@@ -1454,7 +1699,8 @@ fn collect_video_paths_with_limits(root: &Path, max_videos: usize, max_depth: us
     let mut out = Vec::new();
     let mut total_found = 0usize;
     let mut truncated = false;
-    let count_ceiling = max_videos.saturating_mul(25).max(50_000);
+    let mut truncated_at: Option<Instant> = None;
+    let count_ceiling = max_videos.saturating_mul(25).clamp(1_000, 50_000);
     for entry in WalkDir::new(root)
         .follow_links(false)
         .max_depth(max_depth)
@@ -1474,7 +1720,9 @@ fn collect_video_paths_with_limits(root: &Path, max_videos: usize, max_depth: us
                 out.push(entry.into_path());
             } else {
                 truncated = true;
-                if total_found >= count_ceiling {
+                let started = *truncated_at.get_or_insert_with(Instant::now);
+                if total_found >= count_ceiling || started.elapsed() >= VIDEO_TRUNCATION_COUNT_BUDGET
+                {
                     break;
                 }
             }
@@ -1591,7 +1839,17 @@ async fn api_strip_video(
             .into_response();
     }
 
-    let video_scan = collect_video_paths(&canonical);
+    let canonical_for_scan = canonical.clone();
+    let video_scan = match tokio::task::spawn_blocking(move || collect_video_paths(&canonical_for_scan)).await {
+        Ok(scan) => scan,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Lỗi nội bộ khi quét danh sách video." })),
+            )
+                .into_response();
+        }
+    };
     let scan_truncated = video_scan.truncated;
     let scan_total_found = video_scan.total_found;
     let scan_max_videos = video_scan.max_videos;
@@ -2914,15 +3172,34 @@ async fn api_copy_uploaded_to_clipboard(
             writer::ensure_safe_output_dir(&clip_dir)?;
         }
         // Dọn các tệp tạm clipboard cũ trong cùng phiên trước khi ghi tệp mới để giảm thời gian lưu tạm
+        let req_sub_dir = clip_dir.join(next_unique_id("c"));
         if let Ok(entries) = fs::read_dir(&clip_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.is_file() {
+                if p == req_sub_dir {
+                    continue;
+                }
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(p);
+                } else if p.is_file() {
                     let _ = fs::remove_file(p);
                 }
             }
         }
-        let dst_path = clip_dir.join(&name_bg);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut db = fs::DirBuilder::new();
+            db.mode(0o700).recursive(true);
+            db.create(&req_sub_dir)
+                .map_err(|e| format!("Không thể tạo thư mục tạm clipboard phiên hiện tại: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(&req_sub_dir)
+                .map_err(|e| format!("Không thể tạo thư mục tạm clipboard phiên hiện tại: {e}"))?;
+        }
+        let dst_path = req_sub_dir.join(&name_bg);
         {
             use std::io::Write;
             let mut opts = fs::OpenOptions::new();
@@ -3480,7 +3757,8 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let token = generate_random_token();
         let state = AppState::new(port, token.clone());
-        let boot_secret = state.security.boot_secret.clone();
+        let boot_state = state.security.boot.clone();
+        let boot_secret = boot_state.current_secret();
         let ui_cookie = state.security.ui_cookie_token.clone();
         let media_cookie = state.security.media_cookie_token.clone();
         let app = build_router(state);
@@ -3585,6 +3863,9 @@ mod tests {
         assert!(!r_index.contains(TOKEN_PLACEHOLDER));
         assert!(!r_index.contains(CSP_NONCE_PLACEHOLDER));
 
+        // Kiểm tra Max-Age=3600 (60 phút)
+        assert!(r_index_lc.contains("max-age=3600"));
+
         // Dùng lại ?boot= lần 2 (không có cookie UI) -> phải bị chặn 403 (dùng 1 lần)
         let r_boot_replay = send_raw_http(
             port,
@@ -3593,6 +3874,17 @@ mod tests {
         .await;
         assert!(r_boot_replay.starts_with("HTTP/1.1 403"));
         assert!(!r_boot_replay.contains(&token));
+
+        // Cấp lại link ?boot= mới từ Terminal (Enter) -> không cần restart vẫn mở lại được 200
+        let reissued_boot = boot_state.reissue();
+        assert_ne!(reissued_boot, boot_secret);
+        let r_boot_reissued = send_raw_http(
+            port,
+            format!("GET /?boot={reissued_boot} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_boot_reissued.starts_with("HTTP/1.1 200"));
+        assert!(r_boot_reissued.contains(&token));
 
         // Cookie media exif_map_session KHÔNG được phép đọc / lấy token -> 403
         let r_media_cookie_on_root = send_raw_http(
@@ -3611,6 +3903,18 @@ mod tests {
         .await;
         assert!(r_index_reload.starts_with("HTTP/1.1 200"));
         assert!(r_index_reload.contains(&token));
+
+        // Sliding session cookie: gọi API hợp lệ với X-Exif-Map-Token phải tự động gia hạn cả 2 cookie 60 phút
+        let r_api_slide = send_raw_http(
+            port,
+            format!("GET /api/photos HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Exif-Map-Token: {token}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_api_slide.starts_with("HTTP/1.1 200"));
+        let r_api_slide_lc = r_api_slide.to_ascii_lowercase();
+        assert!(r_api_slide_lc.contains("set-cookie: exif_map_ui="));
+        assert!(r_api_slide_lc.contains("set-cookie: exif_map_session="));
+        assert!(r_api_slide_lc.contains("max-age=3600"));
 
         let r_vendor = send_raw_http(
             port,
@@ -4123,7 +4427,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let token = generate_random_token();
         let state = AppState::new(port, token.clone());
-        let boot_secret = state.security.boot_secret.clone();
+        let boot_secret = state.security.boot.current_secret();
         let media_cookie = state.security.media_cookie_token.clone();
 
         let tmp_dir = env::temp_dir().join(format!("exif_map_media_auth_{}", next_unique_id("m")));
@@ -4411,6 +4715,43 @@ mod tests {
         assert!(ensure_path_within_root(&inside, Some(&root)).is_ok());
         assert!(ensure_path_within_root(&outside, Some(&root)).is_err());
         assert!(ensure_path_within_root(&outside, None).is_ok());
+    }
+
+    #[test]
+    fn test_boot_state_lifecycle_invalid_expired_valid_already_used_and_reissue() {
+        let s = BootState::new("secret-token".to_string());
+        assert_eq!(
+            s.try_consume(Some("wrong-token"), BOOT_SECRET_TTL),
+            BootConsumeOutcome::Invalid
+        );
+        assert_eq!(
+            s.try_consume(None, BOOT_SECRET_TTL),
+            BootConsumeOutcome::Invalid
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(
+            s.try_consume(Some("secret-token"), Duration::from_millis(1)),
+            BootConsumeOutcome::Expired
+        );
+        // Nhánh Expired không tiêu thụ mã, nên khi còn trong TTL chuẩn vẫn tiêu thụ được đúng 1 lần
+        assert_eq!(
+            s.try_consume(Some("secret-token"), BOOT_SECRET_TTL),
+            BootConsumeOutcome::Valid
+        );
+        assert_eq!(
+            s.try_consume(Some("secret-token"), BOOT_SECRET_TTL),
+            BootConsumeOutcome::AlreadyUsed
+        );
+        let next = s.reissue();
+        assert_ne!(next, "secret-token");
+        assert_eq!(
+            s.try_consume(Some(&next), BOOT_SECRET_TTL),
+            BootConsumeOutcome::Valid
+        );
+        assert_eq!(
+            s.try_consume(Some(&next), BOOT_SECRET_TTL),
+            BootConsumeOutcome::AlreadyUsed
+        );
     }
 
     #[test]
