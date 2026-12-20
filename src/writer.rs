@@ -2278,6 +2278,7 @@ pub fn verify_video_clean(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn strip_video_metadata_copy(
     src_path: &Path,
     custom_name: Option<&str>,
@@ -2988,7 +2989,7 @@ mod tests {
     fn test_strip_jpeg_whitelist_and_trailing_data() {
         let mut jpeg = Vec::new();
         jpeg.extend_from_slice(&[0xFF, 0xD8]);
-        jpeg.extend_from_slice(&make_jpeg_seg(0xE0, b"JFIF\0\x01\x01"));
+        jpeg.extend_from_slice(&make_jpeg_seg(0xE0, b"JFIF\0\x01\x01\x00\x00\x01\x00\x01\x00\x00"));
         jpeg.extend_from_slice(&make_jpeg_seg(0xE1, b"Exif\0\0GPS_SECRET"));
         jpeg.extend_from_slice(&make_jpeg_seg(0xE2, b"MPF\0TRAILER_THUMB"));
         jpeg.extend_from_slice(&make_jpeg_seg(0xE2, b"ICC_PROFILE\0\x01\x01COLOR"));

@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use walkdir::WalkDir;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -38,7 +38,11 @@ const VENDOR_LEAFLET_JS: &str = include_str!("../web/vendor/leaflet.js");
 const VENDOR_LUCIDE_JS: &str = include_str!("../web/vendor/lucide.min.js");
 const TOKEN_PLACEHOLDER: &str = "__EXIF_MAP_TOKEN__";
 const CSP_NONCE_PLACEHOLDER: &str = "__EXIF_MAP_CSP_NONCE__";
+const UI_SESSION_COOKIE_NAME: &str = "exif_map_ui";
 const MEDIA_SESSION_COOKIE_NAME: &str = "exif_map_session";
+const BOOT_SECRET_TTL: Duration = Duration::from_secs(120);
+const SESSION_COOKIE_MAX_AGE_SECS: u64 = 8 * 60 * 60;
+const CLIPBOARD_TEMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 // Giới hạn tài nguyên quét thư mục mặc định chống treo CPU/RAM trên thư mục quá lớn (đổi được qua biến môi trường).
 const DEFAULT_MAX_SCAN_FILES: usize = 10_000;
 const DEFAULT_MAX_SCAN_VIDEOS: usize = 2_000;
@@ -106,6 +110,9 @@ struct SecurityConfig {
     port: u16,
     token: String,
     boot_secret: String,
+    boot_used: Arc<AtomicBool>,
+    boot_created_at: Instant,
+    ui_cookie_token: String,
     media_cookie_token: String,
     csp_nonce: String,
 }
@@ -144,6 +151,7 @@ impl AppState {
     fn new_with_ocr_persist(port: u16, token: String, persist_disk: bool) -> Self {
         let boot_secret = generate_random_token();
         let csp_nonce = generate_random_token();
+        let ui_cookie_token = generate_random_token();
         let media_cookie_token = generate_random_token();
         // Sinh hậu tố ngẫu nhiên độc lập (không tái sử dụng csp_nonce xuất hiện trong HTML)
         let clip_rand = generate_random_token();
@@ -168,6 +176,9 @@ impl AppState {
                 port,
                 token,
                 boot_secret,
+                boot_used: Arc::new(AtomicBool::new(false)),
+                boot_created_at: Instant::now(),
+                ui_cookie_token,
                 media_cookie_token,
                 csp_nonce,
             },
@@ -359,7 +370,7 @@ fn generate_random_token() -> String {
     hex
 }
 
-/// So sánh 2 chuỗi byte theo thời gian hằng (constant-time) để chống timing attack.
+/// So sánh 2 chuỗi byte theo thời gian hằng (dành riêng cho token 256-bit độ dài cố định 64 hex).
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff: u8 = if a.len() != b.len() { 1 } else { 0 };
     let max_len = a.len().max(b.len());
@@ -718,6 +729,12 @@ fn parse_launch_args(args: &[String]) -> Result<LaunchMode, String> {
         });
     }
 
+    if allowed_root.is_some() || no_open {
+        return Err(
+            "Cờ --root và --no-open chỉ áp dụng cho chế độ Web UI (--serve), không áp dụng cho chế độ CLI."
+                .to_string(),
+        );
+    }
     let Some(input) = positionals.first().cloned() else {
         return Err("Chế độ CLI cần chỉ định đường dẫn thư mục hoặc tệp ảnh đầu vào.".to_string());
     };
@@ -964,18 +981,27 @@ fn cleanup_stale_clipboard_dirs(current_session_dir: &Path) {
             if name != "exif_map_clipboard" && !name.starts_with("exif_map_clip_") {
                 continue;
             }
-            // Không xóa thư mục tạm của một tiến trình Exif_Map khác đang chạy song song
-            if let Some(pid) = parse_clipboard_dir_pid(&name) {
-                if is_pid_alive(pid) {
-                    continue;
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            // Dự phòng chống PID reuse sau reboot: thư mục tạm quá 24 giờ luôn được dọn sạch
+            let is_expired = meta
+                .modified()
+                .ok()
+                .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+                .map(|age| age >= CLIPBOARD_TEMP_MAX_AGE)
+                .unwrap_or(false);
+            if !is_expired {
+                if let Some(pid) = parse_clipboard_dir_pid(&name) {
+                    if is_pid_alive(pid) {
+                        continue;
+                    }
                 }
             }
-            if fs::symlink_metadata(&path)
-                .map(|m| m.is_dir() && !m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                let _ = fs::remove_dir_all(&path);
-            }
+            let _ = fs::remove_dir_all(&path);
         }
     }
 }
@@ -1027,29 +1053,46 @@ async fn serve_index(
     Query(query): Query<IndexBootQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let has_valid_boot = query
-        .boot
-        .as_deref()
-        .map(|b| constant_time_eq(b.as_bytes(), state.security.boot_secret.as_bytes()))
+    let has_valid_ui_cookie = extract_cookie_from_headers(&headers, UI_SESSION_COOKIE_NAME)
+        .map(|v| constant_time_eq(v.as_bytes(), state.security.ui_cookie_token.as_bytes()))
         .unwrap_or(false);
-    let has_valid_session_cookie =
-        extract_cookie_from_headers(&headers, MEDIA_SESSION_COOKIE_NAME)
-            .map(|v| constant_time_eq(v.as_bytes(), state.security.media_cookie_token.as_bytes()))
-            .unwrap_or(false);
 
-    if !has_valid_boot && !has_valid_session_cookie {
-        return (
-            StatusCode::FORBIDDEN,
-            [
-                (header::CACHE_CONTROL, "no-store"),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            ],
-            Html(
-                "<!doctype html><html lang=\"vi\"><head><meta charset=\"utf-8\"><title>Exif_Map — Cần liên kết khởi chạy</title></head><body style=\"font-family:system-ui,sans-serif;max-width:560px;margin:64px auto;padding:0 20px;color:#0f172a;line-height:1.6\"><h2>403 — Phiên chưa được xác thực</h2><p>Để bảo vệ dữ liệu trên máy dùng chung, Exif_Map chỉ cấp phiên truy cập thông qua liên kết chứa mã khởi chạy <code>?boot=...</code> in trong cửa sổ Terminal khi khởi động server.</p><p>Hãy mở lại đúng đường dẫn có tham số <code>?boot=...</code> từ Terminal (sau lần mở đầu tiên, trình duyệt sẽ lưu cookie phiên cục bộ để bạn có thể tải lại trang bình thường).</p></body></html>"
-                    .to_string(),
-            ),
-        )
-            .into_response();
+    if !has_valid_ui_cookie {
+        let boot_matches = query
+            .boot
+            .as_deref()
+            .map(|b| constant_time_eq(b.as_bytes(), state.security.boot_secret.as_bytes()))
+            .unwrap_or(false);
+        let within_ttl = state.security.boot_created_at.elapsed() <= BOOT_SECRET_TTL;
+        let consumed_now = boot_matches
+            && within_ttl
+            && state
+                .security
+                .boot_used
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+
+        if !consumed_now {
+            let reason = if boot_matches && !within_ttl {
+                "Liên kết khởi chạy <code>?boot=...</code> đã hết hạn (quá 120 giây). Hãy khởi động lại server trong Terminal để nhận liên kết mới."
+            } else if boot_matches {
+                "Liên kết khởi chạy <code>?boot=...</code> là mã dùng một lần và đã được sử dụng. Hãy mở tab trình duyệt đã xác thực hoặc khởi động lại server."
+            } else {
+                "Để bảo vệ dữ liệu trên máy dùng chung, Exif_Map chỉ cấp phiên truy cập thông qua liên kết khởi chạy dùng 1 lần <code>?boot=...</code> in trong cửa sổ Terminal khi khởi động server."
+            };
+            return (
+                StatusCode::FORBIDDEN,
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::REFERRER_POLICY, "no-referrer"),
+                ],
+                Html(format!(
+                    "<!doctype html><html lang=\"vi\"><head><meta charset=\"utf-8\"><title>Exif_Map — Cần liên kết khởi chạy</title></head><body style=\"font-family:system-ui,sans-serif;max-width:560px;margin:64px auto;padding:0 20px;color:#0f172a;line-height:1.6\"><h2>403 — Phiên chưa được xác thực</h2><p>{reason}</p></body></html>"
+                )),
+            )
+                .into_response();
+        }
     }
 
     let nonce = &state.security.csp_nonce;
@@ -1059,20 +1102,32 @@ async fn serve_index(
     let csp = format!(
         "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://server.arcgisonline.com; media-src 'self' blob: data:; connect-src 'self' blob: data:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     );
-    let session_cookie = format!(
-        "{MEDIA_SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
+    // Tách biệt 2 cookie: exif_map_ui (Path=/) chỉ dùng tải lại trang /, exif_map_session (Path=/api/) chỉ mở route media
+    let ui_cookie = format!(
+        "{UI_SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_COOKIE_MAX_AGE_SECS}",
+        state.security.ui_cookie_token
+    );
+    let media_cookie = format!(
+        "{MEDIA_SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/api/; Max-Age={SESSION_COOKIE_MAX_AGE_SECS}",
         state.security.media_cookie_token
     );
-    (
+    let mut resp = (
         [
             (header::CACHE_CONTROL, "no-store".to_string()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::REFERRER_POLICY, "no-referrer".to_string()),
             (header::CONTENT_SECURITY_POLICY, csp),
-            (header::SET_COOKIE, session_cookie),
         ],
         Html(rendered),
     )
-        .into_response()
+        .into_response();
+    if let Ok(v) = HeaderValue::from_str(&ui_cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&media_cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    resp
 }
 
 async fn serve_vendor_tailwind() -> impl IntoResponse {
@@ -1358,8 +1413,18 @@ struct VideoStripResponse {
     count: usize,
     failed: usize,
     warnings: usize,
+    truncated: bool,
+    total_found: usize,
+    max_videos: usize,
     items: Vec<VideoStripItem>,
     errors: Vec<VideoStripError>,
+}
+
+struct VideoScanOutcome {
+    paths: Vec<PathBuf>,
+    truncated: bool,
+    total_found: usize,
+    max_videos: usize,
 }
 
 fn max_scan_videos_from_env() -> usize {
@@ -1370,16 +1435,26 @@ fn max_scan_videos_from_env() -> usize {
         .unwrap_or(DEFAULT_MAX_SCAN_VIDEOS)
 }
 
-fn collect_video_paths_with_limits(root: &Path, max_videos: usize, max_depth: usize) -> Vec<PathBuf> {
+fn collect_video_paths_with_limits(root: &Path, max_videos: usize, max_depth: usize) -> VideoScanOutcome {
     if root.is_file() {
-        return if is_supported_video(root) {
+        let paths = if is_supported_video(root) {
             vec![root.to_path_buf()]
         } else {
             Vec::new()
         };
+        let total_found = paths.len();
+        return VideoScanOutcome {
+            paths,
+            truncated: false,
+            total_found,
+            max_videos,
+        };
     }
 
     let mut out = Vec::new();
+    let mut total_found = 0usize;
+    let mut truncated = false;
+    let count_ceiling = max_videos.saturating_mul(25).max(50_000);
     for entry in WalkDir::new(root)
         .follow_links(false)
         .max_depth(max_depth)
@@ -1394,17 +1469,27 @@ fn collect_video_paths_with_limits(root: &Path, max_videos: usize, max_depth: us
         .filter_map(|e| e.ok())
     {
         if entry.file_type().is_file() && is_supported_video(entry.path()) {
-            if out.len() >= max_videos {
-                break;
+            total_found += 1;
+            if out.len() < max_videos {
+                out.push(entry.into_path());
+            } else {
+                truncated = true;
+                if total_found >= count_ceiling {
+                    break;
+                }
             }
-            out.push(entry.into_path());
         }
     }
     out.sort();
-    out
+    VideoScanOutcome {
+        paths: out,
+        truncated,
+        total_found,
+        max_videos,
+    }
 }
 
-fn collect_video_paths(root: &Path) -> Vec<PathBuf> {
+fn collect_video_paths(root: &Path) -> VideoScanOutcome {
     let limits = ScanLimits::from_env();
     collect_video_paths_with_limits(root, max_scan_videos_from_env(), limits.max_depth)
 }
@@ -1506,7 +1591,11 @@ async fn api_strip_video(
             .into_response();
     }
 
-    let targets = collect_video_paths(&canonical);
+    let video_scan = collect_video_paths(&canonical);
+    let scan_truncated = video_scan.truncated;
+    let scan_total_found = video_scan.total_found;
+    let scan_max_videos = video_scan.max_videos;
+    let targets = video_scan.paths;
     if targets.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -1591,14 +1680,24 @@ async fn api_strip_video(
     }
 
     let warnings = items.iter().filter(|it| it.warning.is_some()).count();
-    Json(VideoStripResponse {
+    let mut resp = Json(VideoStripResponse {
         count: items.len(),
         failed: errors.len(),
         warnings,
+        truncated: scan_truncated,
+        total_found: scan_total_found,
+        max_videos: scan_max_videos,
         items,
         errors,
     })
-    .into_response()
+    .into_response();
+    if scan_truncated {
+        resp.headers_mut().insert(
+            HeaderName::from_static("x-exif-map-video-truncated"),
+            HeaderValue::from_static("true"),
+        );
+    }
+    resp
 }
 
 
@@ -2146,20 +2245,23 @@ struct CapabilitiesResponse {
     exiftool_warning: Option<String>,
     os: &'static str,
     local_only: bool,
+    root_scoped: bool,
 }
 
-fn build_capabilities_response() -> CapabilitiesResponse {
+fn build_capabilities_response(root_scoped: bool) -> CapabilitiesResponse {
     CapabilitiesResponse {
         exiftool_available: writer::is_exiftool_available(),
         ffmpeg_available: writer::is_ffmpeg_available(),
         exiftool_warning: writer::exiftool_version_warning(),
         os: env::consts::OS,
         local_only: true,
+        root_scoped,
     }
 }
 
-async fn api_capabilities() -> impl IntoResponse {
-    match tokio::task::spawn_blocking(build_capabilities_response).await {
+async fn api_capabilities(State(state): State<AppState>) -> impl IntoResponse {
+    let root_scoped = state.allowed_root.is_some();
+    match tokio::task::spawn_blocking(move || build_capabilities_response(root_scoped)).await {
         Ok(resp) => Json(resp).into_response(),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2169,10 +2271,11 @@ async fn api_capabilities() -> impl IntoResponse {
     }
 }
 
-async fn api_refresh_capabilities() -> impl IntoResponse {
-    match tokio::task::spawn_blocking(|| {
+async fn api_refresh_capabilities(State(state): State<AppState>) -> impl IntoResponse {
+    let root_scoped = state.allowed_root.is_some();
+    match tokio::task::spawn_blocking(move || {
         writer::refresh_tool_capabilities();
-        build_capabilities_response()
+        build_capabilities_response(root_scoped)
     })
     .await
     {
@@ -3378,6 +3481,7 @@ mod tests {
         let token = generate_random_token();
         let state = AppState::new(port, token.clone());
         let boot_secret = state.security.boot_secret.clone();
+        let ui_cookie = state.security.ui_cookie_token.clone();
         let media_cookie = state.security.media_cookie_token.clone();
         let app = build_router(state);
 
@@ -3465,22 +3569,44 @@ mod tests {
         assert!(r_index_bad_boot.starts_with("HTTP/1.1 403"));
         assert!(!r_index_bad_boot.contains(&token));
 
-        // GET / với ?boot= hợp lệ -> 200 + cấp token & cookie phiên
+        // GET / với ?boot= hợp lệ lần 1 -> 200 + cấp token & 2 cookie tách biệt + Referrer-Policy
         let r_index = send_raw_http(
             port,
             format!("GET /?boot={boot_secret} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
         )
         .await;
         assert!(r_index.starts_with("HTTP/1.1 200"));
-        assert!(r_index.to_ascii_lowercase().contains("content-security-policy:"));
+        let r_index_lc = r_index.to_ascii_lowercase();
+        assert!(r_index_lc.contains("content-security-policy:"));
+        assert!(r_index_lc.contains("referrer-policy: no-referrer"));
+        assert!(r_index_lc.contains("set-cookie: exif_map_ui="));
+        assert!(r_index_lc.contains("set-cookie: exif_map_session="));
         assert!(r_index.contains(&token));
         assert!(!r_index.contains(TOKEN_PLACEHOLDER));
         assert!(!r_index.contains(CSP_NONCE_PLACEHOLDER));
 
-        // Tải lại GET / (không có ?boot=) nhưng có cookie phiên hợp lệ -> 200
-        let r_index_reload = send_raw_http(
+        // Dùng lại ?boot= lần 2 (không có cookie UI) -> phải bị chặn 403 (dùng 1 lần)
+        let r_boot_replay = send_raw_http(
+            port,
+            format!("GET /?boot={boot_secret} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_boot_replay.starts_with("HTTP/1.1 403"));
+        assert!(!r_boot_replay.contains(&token));
+
+        // Cookie media exif_map_session KHÔNG được phép đọc / lấy token -> 403
+        let r_media_cookie_on_root = send_raw_http(
             port,
             format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: exif_map_session={media_cookie}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_media_cookie_on_root.starts_with("HTTP/1.1 403"));
+        assert!(!r_media_cookie_on_root.contains(&token));
+
+        // Tải lại GET / với cookie UI exif_map_ui hợp lệ -> 200
+        let r_index_reload = send_raw_http(
+            port,
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: exif_map_ui={ui_cookie}\r\nConnection: close\r\n\r\n"),
         )
         .await;
         assert!(r_index_reload.starts_with("HTTP/1.1 200"));
@@ -3986,6 +4112,8 @@ mod tests {
                 include_ocr: true,
             })
         );
+        assert!(parse_launch_args(&to_vec(&["/duong/dan/anh", "--root", "/tmp"])).is_err());
+        assert!(parse_launch_args(&to_vec(&["/duong/dan/anh", "--no-open"])).is_err());
         assert_eq!(parse_launch_args(&to_vec(&["--help"])), Ok(LaunchMode::Help));
     }
 
@@ -4296,7 +4424,10 @@ mod tests {
             fs::write(tmp.join(format!("clip_{i}.mp4")), b"fake").unwrap();
         }
         let capped = collect_video_paths_with_limits(&tmp, 3, 4);
-        assert_eq!(capped.len(), 3);
+        assert_eq!(capped.paths.len(), 3);
+        assert!(capped.truncated);
+        assert_eq!(capped.total_found, 5);
+        assert_eq!(capped.max_videos, 3);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

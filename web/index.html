@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="no-referrer" />
   <meta name="exif-map-token" content="__EXIF_MAP_TOKEN__" />
   <title>Exif_Map — Bản đồ ảnh EXIF & Quản lý GPS</title>
   <script src="vendor/tailwind.js"></script>
@@ -2064,6 +2065,7 @@
       mapPickMode: false,
       serverHasExiftool: null,
       serverHasFfmpeg: null,
+      serverRootScoped: null,
       serverExiftoolWarning: null,
       serverOs: null,
       serverReachable: false,
@@ -4730,6 +4732,15 @@
         });
       }
 
+      if (isHttp && state.capabilitiesKnown && state.serverRootScoped === false) {
+        items.push({
+          status: 'risk',
+          title: 'Chưa giới hạn thư mục (--root)',
+          detail: 'Server đang cho phép quét mọi thư mục trên máy. Nên chạy thêm --root <thư_mục_ảnh> trên máy dùng chung.',
+          tooltip: 'Khởi động bằng: cargo run -- --root "/duong/dan/thu_muc_anh" để khóa phạm vi truy cập file đầu vào.'
+        });
+      }
+
       if (!batchReencode && state.serverHasExiftool !== true && specialTargets.length > 0) {
         items.push({
           status: 'risk',
@@ -4926,6 +4937,7 @@
         state.capabilitiesKnown = true;
         if (typeof cap.exiftoolAvailable === 'boolean') state.serverHasExiftool = cap.exiftoolAvailable;
         if (typeof cap.ffmpegAvailable === 'boolean') state.serverHasFfmpeg = cap.ffmpegAvailable;
+        if (typeof cap.rootScoped === 'boolean') state.serverRootScoped = cap.rootScoped;
         state.serverExiftoolWarning = cap.exiftoolWarning || null;
         if (cap.os) state.serverOs = cap.os;
         renderAllRiskChecklists();
@@ -8276,15 +8288,32 @@
           </div>
         `).join('');
 
+        const truncated = Boolean(data.truncated) || res.headers.get('x-exif-map-video-truncated') === 'true';
+        const maxVideos = Number(data.maxVideos) || 2000;
+        const totalFound = Number(data.totalFound) || (Number(data.count) || 0);
+        const processedCount = (Number(data.count) || 0) + (Number(data.failed) || 0);
+        const remaining = Math.max(0, totalFound - processedCount);
+        const truncatedBanner = truncated
+          ? `<div class="p-3 rounded-xl bg-amber-50 border-2 border-amber-400 text-xs text-amber-900 space-y-1">
+               <p class="font-bold">⚠️ Cảnh báo: Danh sách video bị cắt ở giới hạn ${maxVideos.toLocaleString('vi-VN')} tệp — thư mục CHƯA sạch toàn bộ!</p>
+               <p>Phát hiện ít nhất <b>${totalFound.toLocaleString('vi-VN')}</b> video, còn khoảng <b>${remaining.toLocaleString('vi-VN')}</b> tệp chưa được xử lý (vẫn có thể chứa GPS gốc). Hãy chia nhỏ theo thư mục con hoặc đặt biến môi trường <code>EXIF_MAP_MAX_SCAN_VIDEOS</code> lớn hơn rồi chạy lại.</p>
+             </div>`
+          : '';
+
         box.innerHTML = `
-          <div class="text-xs font-semibold text-slate-800">
-            Hoàn tất: ${Number(data.count) || 0} video sạch${Number(data.failed) ? `, ${Number(data.failed)} lỗi` : ''}. File gốc được giữ nguyên 100%.
+          ${truncatedBanner}
+          <div class="text-xs font-semibold ${truncated ? 'text-amber-800' : 'text-slate-800'}">
+            ${truncated
+              ? `Đã dừng ở giới hạn ${maxVideos.toLocaleString('vi-VN')} video: ${Number(data.count) || 0} video sạch${Number(data.failed) ? `, ${Number(data.failed)} lỗi` : ''} (còn ${remaining.toLocaleString('vi-VN')} tệp chưa xử lý). File gốc được giữ nguyên 100%.`
+              : `Hoàn tất: ${Number(data.count) || 0} video sạch${Number(data.failed) ? `, ${Number(data.failed)} lỗi` : ''}. File gốc được giữ nguyên 100%.`}
           </div>
           ${itemsHtml}
           ${errorsHtml}
         `;
         if (window.lucide) lucide.createIcons();
-        showToast(`Đã xóa metadata cho ${data.count} video (lưu trong exif_map_clean/).`);
+        showToast(truncated
+          ? `⚠️ Đã dừng ở giới hạn ${maxVideos} video (${data.count} sạch, còn ${remaining} tệp chưa xử lý)!`
+          : `Đã xóa metadata cho ${data.count} video (lưu trong exif_map_clean/).`);
       } catch (_err) {
         box.innerHTML = `<div class="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800">Không kết nối được Rust local server (hãy mở qua <code>cargo run</code> tại <code>http://127.0.0.1:3030</code>).</div>`;
       }

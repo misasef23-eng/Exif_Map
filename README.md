@@ -37,7 +37,7 @@
 * **Đặt tên tệp tùy chỉnh, Copy ảnh kèm EXIF & Che mờ Pixel (Mosaic):** Đặt tên tệp tùy ý trước khi tải/lưu bản sao, sao chép tệp ảnh giữ nguyên 100% EXIF vào clipboard hệ điều hành (macOS/Windows/Linux) và vẽ hiệu ứng che mờ ô vuông (cọ tự do hoặc khung chữ nhật, chỉnh kích thước ô pixel, hoàn tác, tùy chọn giữ/xóa EXIF).
 * **Xuất chuẩn GeoJSON (RFC 7946):** Xem trước mã JSON, sao chép nhanh hoặc tải tệp `exif_map.geojson` theo đúng thứ tự tọa độ `[kinh_độ, vĩ_độ]` (kèm `độ_cao` và `ocr_text` nếu có).
 
-## Lưu ý đóng gói & biên dịch (v0.8.3)
+## Lưu ý đóng gói & biên dịch (v0.8.5)
 
 * Tên package trong `Cargo.toml` đã chuẩn hóa theo quy ước Rust thành `exif_map`, nên file biên dịch bản release sẽ là `target/release/exif_map` (thay vì `Exif_Map`).
 * Khi đẩy dự án lên Git, nên dùng `git` trên terminal (tránh dùng nút *Add files via upload* trên web GitHub vì Finder trên macOS mặc định ẩn tệp chấm `.gitignore`), chạy `cargo test` để tạo `Cargo.lock` và **commit kèm cả `.gitignore` lẫn `Cargo.lock`** để đảm bảo build tái lập và không đẩy nhầm `target/` hay ảnh bản sao.
@@ -59,7 +59,7 @@ Exif_Map/
 ├── .gitignore        # Chặn commit nhầm cache OCR, /target và thư mục bản sao đầu ra
 ├── .github/workflows/ci.yml  # GitHub Actions 3 HĐH (Ubuntu, macOS, Windows) chạy cargo check, clippy & cargo test
 ├── LICENSE           # Giấy phép mã nguồn mở MIT
-├── Cargo.toml        # Khai báo package exif_map (v0.8.3, binary release: target/release/exif_map) và các crate phụ thuộc
+├── Cargo.toml        # Khai báo package exif_map (v0.8.5, binary release: target/release/exif_map) và các crate phụ thuộc
 ├── README.md         # Tài liệu hướng dẫn chi tiết
 ├── assets/
 │   ├── demo.jpg              # Ảnh minh họa giao diện bản đồ tổng quan Exif_Map
@@ -84,7 +84,7 @@ Mở terminal trong thư mục `Exif_Map/` và chạy:
 cargo run
 ```
 
-Mở trình duyệt tại `http://127.0.0.1:3030` (hoặc đổi cổng bằng `cargo run -- --serve 8080`). Trong thanh quản lý bên trái:
+Server sẽ tự mở trình duyệt mặc định kèm liên kết khởi chạy dùng một lần `http://127.0.0.1:3030/?boot=<mã_256_bit>` (truy cập trần `http://127.0.0.1:3030` sẽ bị chặn `403 Forbidden` để bảo vệ phiên trên máy dùng chung). Tùy chọn khởi chạy: `--serve <port>`, `--root <thu_muc_goc>` (khuyến nghị để giới hạn thư mục đầu vào được phép quét/xử lý; bản sao sạch vẫn ghi cạnh tệp gốc trong `exif_map_clean/` hoặc `exif_map_edited/`), `--no-open` (không tự mở trình duyệt), `--persist-ocr-cache`. Ở chế độ CLI: thêm `--include-path` hoặc `--include-ocr` nếu muốn kèm 2 trường này vào GeoJSON (mặc định bị ẩn để bảo vệ riêng tư). Trong thanh quản lý bên trái:
 1. Nhập đường dẫn thư mục ảnh trên máy (ví dụ `/Users/ban/Pictures/Travel`) rồi bấm **Quét**.
 2. Bấm **OCR** để chạy nhận diện chữ nền. Mặc định kết quả chỉ giữ trên **RAM** (tắt server sẽ xóa sạch và lần sau phải OCR lại). Nếu muốn giữ lại giữa các lần mở, tích ô **Lưu cache OCR mã hóa** ngay dưới nút **OCR** hoặc khởi chạy với `cargo run -- --persist-ocr-cache`.
 3. Gõ từ khóa cần tìm (có dấu hoặc không dấu) vào ô tìm kiếm để lọc ảnh và ghim bản đồ.
@@ -168,7 +168,7 @@ cargo test
 
 ## Lưu ý
 
-* **Bảo mật cục bộ, Bảo vệ 100% API trước truy cập cross-site & Tùy chọn Ngoại tuyến (v0.8.3):** Toàn bộ thư viện giao diện (`Tailwind CSS Play bundle`, `Leaflet 1.9.4`, `Lucide 0.460.0`) được đóng gói sẵn trong `web/vendor/` và nhúng trực tiếp vào binary Rust (không tải script/CSS/font từ CDN bên ngoài; riêng bản đồ nền mặc định tải tile từ Esri `server.arcgisonline.com` để hiển thị trực quan và có thể tắt 100% bằng nút **Ngoại tuyến** bất kỳ lúc nào). Máy chủ chỉ bind `127.0.0.1`, áp dụng `Content-Security-Policy` kèm `nonce`, kiểm tra `Host` ngay từ trang `/`, và **không còn bất kỳ ngoại lệ miễn xác thực nào dưới `/api/*`**: mọi API ghi và API JSON `GET` bắt buộc header `X-Exif-Map-Token` 256-bit, còn các route tải media trực tiếp (`/api/photo/{id}`, `.../download`) bắt buộc cookie phiên `exif_map_session` (`HttpOnly; SameSite=Strict; Path=/api/`, dùng khóa 256-bit riêng biệt do `/` cấp) hoặc `X-Exif-Map-Token` (chặn truy cập cross-site ngay cả khi trình duyệt không gửi `Sec-Fetch-Site`). **Lưu ý trung thực về phạm vi bảo vệ:** Token và cookie phiên giúp chống **CSRF và DNS rebinding từ trình duyệt web bên ngoài**, nhưng **không phải cơ chế xác thực chống tiến trình cục bộ hay tài khoản khác trên máy tính dùng chung** (bất kỳ tiến trình nào trên cùng máy kết nối được `127.0.0.1:3030` đều có thể đọc `/` để lấy phiên).
+* **Bảo mật cục bộ nhiều lớp & Tùy chọn Ngoại tuyến (v0.8.5):** Toàn bộ thư viện giao diện (`Tailwind CSS Play bundle`, `Leaflet 1.9.4`, `Lucide 0.460.0`) được đóng gói sẵn trong `web/vendor/` kèm kiểm tra SHA-256 trong CI và nhúng trực tiếp vào binary Rust (riêng bản đồ nền mặc định tải tile từ Esri `server.arcgisonline.com` và có thể chuyển sang bản đồ vector **Ngoại tuyến** 100% bất kỳ lúc nào). Máy chủ chỉ bind `127.0.0.1`, áp dụng `Content-Security-Policy` kèm `nonce`, `Referrer-Policy: no-referrer`, kiểm tra `Host`/`Origin`/`Sec-Fetch-Site`. Trang `/` yêu cầu mã khởi chạy `?boot=<256-bit>` **dùng 1 lần có thời hạn 120 giây** (tự xóa khỏi thanh địa chỉ sau khi nạp) hoặc cookie giao diện `exif_map_ui` (`HttpOnly; SameSite=Strict; Path=/; Max-Age=28800`), tách biệt hoàn toàn với cookie media `exif_map_session` (`Path=/api/; Max-Age=28800`) — cookie media không thể đọc lại `/` hay lấy token API. Hỗ trợ cờ `--root <thu_muc>` để giới hạn phạm vi đọc của server, `-protocol_whitelist file` cho `ffmpeg`/`ffprobe`, dò đường dẫn tuyệt đối chống PATH hijacking, và ẩn mặc định `path`/`ocr_text` khi xuất GeoJSON.
 * **Giới hạn tài nguyên quét thư mục (v0.7.9):** Để tránh treo CPU/RAM trên thư mục quá lớn, `/api/scan` và CLI áp dụng giới hạn mặc định: tối đa `10.000` ảnh (`EXIF_MAP_MAX_SCAN_FILES`), độ sâu thư mục `16` cấp (`EXIF_MAP_MAX_SCAN_DEPTH`), dung lượng tối đa mỗi ảnh `128 MiB` (`EXIF_MAP_MAX_IMAGE_BYTES`), và chặn chạy nhiều lệnh quét đè nhau cùng lúc (`429`). Khi chạm giới hạn, giao diện hiển thị cảnh báo rõ ràng thay vì âm thầm cắt bớt.
 * **Quyền riêng tư thư mục & tệp đầu ra `0700`/`0600` trên Unix (v0.7.9):** Thư mục đầu ra `exif_map_clean/` và `exif_map_edited/` được tạo với quyền `0700` (chống symlink), mọi tệp bản sao ảnh/video mới và tệp GeoJSON xuất từ CLI được siết quyền `0600` trên macOS/Linux (tự bỏ qua mềm nếu lưu lên ổ đĩa không hỗ trợ POSIX như FAT32/exFAT).
 * **Tệp tạm Clipboard & Xóa sạch khi tắt server:** Khi dùng chức năng **Copy ảnh** cho tệp kéo thả trên trình duyệt (`/api/clipboard/copy-file`), hệ điều hành cần một tệp tạm cục bộ để dán nguyên tệp ảnh kèm EXIF; ứng dụng lưu vào thư mục ngẫu nhiên riêng từng phiên quyền `0700` (tệp `0600`), tự xóa tệp trước đó khi copy tệp mới, tự dọn thư mục cũ `exif_map_clipboard` lúc khởi động và xóa sạch toàn bộ khi tắt server (`Ctrl+C`).
