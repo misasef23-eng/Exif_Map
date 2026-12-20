@@ -1432,6 +1432,19 @@
           <i data-lucide="x" class="w-5 h-5"></i>
         </button>
       </div>
+      <div class="px-5 py-2.5 border-b border-slate-200 bg-slate-50/90 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-700">
+        <div class="flex flex-wrap items-center gap-3.5">
+          <label class="inline-flex items-center gap-1.5 cursor-pointer select-none">
+            <input id="geojsonIncludePath" type="checkbox" class="w-3.5 h-3.5 accent-emerald-600 rounded cursor-pointer" />
+            <span>Kèm đường dẫn tệp (<code>path</code>)</span>
+          </label>
+          <label class="inline-flex items-center gap-1.5 cursor-pointer select-none">
+            <input id="geojsonIncludeOcr" type="checkbox" class="w-3.5 h-3.5 accent-emerald-600 rounded cursor-pointer" />
+            <span>Kèm chữ OCR (<code>ocr_text</code>)</span>
+          </label>
+        </div>
+        <span class="text-[10px] text-slate-500">Mặc định ẩn để bảo vệ tên tài khoản &amp; giấy tờ khi chia sẻ</span>
+      </div>
       <pre id="jsonCodeBlock" class="flex-1 overflow-auto bg-slate-950 text-emerald-300 text-xs p-4 font-mono custom-scroll leading-relaxed"></pre>
       <div class="px-5 py-3 border-t border-slate-200 flex items-center justify-end gap-2 bg-slate-50">
         <button id="btnCopyJson" type="button" class="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-700">
@@ -1899,6 +1912,14 @@
   </div>
 
   <script nonce="__EXIF_MAP_CSP_NONCE__">
+    try {
+      const _bootUrl = new URL(window.location.href);
+      if (_bootUrl.searchParams.has('boot')) {
+        _bootUrl.searchParams.delete('boot');
+        const _cleanQs = _bootUrl.searchParams.toString();
+        window.history.replaceState({}, '', _bootUrl.pathname + (_cleanQs ? '?' + _cleanQs : '') + _bootUrl.hash);
+      }
+    } catch (_e) {}
     // =========================================================================
     // 1. Grounded Sample Photos (Tool-verified Vietnam coordinates)
     // =========================================================================
@@ -2761,11 +2782,14 @@
 
     function buildGeoJson() {
       const list = getExportablePhotos();
+      const includePath = Boolean(document.getElementById('geojsonIncludePath')?.checked);
+      const includeOcr = Boolean(document.getElementById('geojsonIncludeOcr')?.checked);
       return {
         type: 'FeatureCollection',
         features: list.map((p) => {
           const coords = p.altitude !== null ? [p.lon, p.lat, p.altitude] : [p.lon, p.lat];
-          const props = { filename: p.filename, path: p.path };
+          const props = { filename: p.filename };
+          if (includePath && p.path) props.path = p.path;
           if (p.datetime) props.datetime = p.datetime;
           if (p.cameraMake) props.camera_make = p.cameraMake;
           if (p.cameraModel) props.camera_model = p.cameraModel;
@@ -2773,7 +2797,7 @@
           if (p.focalLength) props.focal_length = p.focalLength;
           if (p.fNumber) props.aperture = p.fNumber;
           if (p.iso) props.iso = p.iso;
-          if (p.ocrText) props.ocr_text = p.ocrText;
+          if (includeOcr && p.ocrText) props.ocr_text = p.ocrText;
           return {
             type: 'Feature',
             geometry: { type: 'Point', coordinates: coords },
@@ -3214,7 +3238,7 @@
 
       document.getElementById('detailMetaList').innerHTML = rows.map(([label, val]) => `
         <div class="flex items-start justify-between gap-3 py-1.5 border-b border-slate-100 last:border-0">
-          <span class="text-slate-500 shrink-0">${label}</span>
+          <span class="text-slate-500 shrink-0">${escapeHtml(label)}</span>
           <span class="font-medium text-slate-900 text-right font-mono text-[11px] break-all">${escapeHtml(val)}</span>
         </div>
       `).join('');
@@ -3773,6 +3797,13 @@
         copyText(document.getElementById('jsonCodeBlock').textContent, 'Đã sao chép GeoJSON vào clipboard.');
       });
       document.getElementById('btnDownloadJsonModal').addEventListener('click', downloadGeoJson);
+      ['geojsonIncludePath', 'geojsonIncludeOcr'].forEach((cbId) => {
+        document.getElementById(cbId)?.addEventListener('change', () => {
+          const geo = buildGeoJson();
+          document.getElementById('jsonModalSub').textContent = `${geo.features.length} điểm GPS (thứ tự [kinh_độ, vĩ_độ])`;
+          document.getElementById('jsonCodeBlock').textContent = JSON.stringify(geo, null, 2);
+        });
+      });
 
       window.addEventListener('resize', () => {
         if (map) map.invalidateSize();
@@ -6283,13 +6314,53 @@
       };
     }
 
+    // Bảo lưu & phối hợp chỉnh sửa giữa 2 tab "Cắt ảnh" và "Che mờ Pixel" trong cùng phiên ảnh
+    function getCropDisplaySourceCanvas() {
+      const src = cropState.sourceCanvas;
+      if (!src) return null;
+      if (
+        mosaicState.loadedPhotoId &&
+        mosaicState.loadedPhotoId === cropState.loadedPhotoId &&
+        mosaicState.committedCanvas &&
+        mosaicState.ops.length > 0 &&
+        mosaicState.committedCanvas.width === src.width &&
+        mosaicState.committedCanvas.height === src.height
+      ) {
+        return mosaicState.committedCanvas;
+      }
+      return src;
+    }
+
+    function getActiveCropViewportForMosaic() {
+      const src = mosaicState.sourceCanvas;
+      if (!src) return { sx: 0, sy: 0, sw: 0, sh: 0, isCropped: false };
+      if (
+        cropState.loadedPhotoId &&
+        cropState.loadedPhotoId === mosaicState.loadedPhotoId &&
+        cropState.sourceCanvas &&
+        cropState.sourceCanvas.width === src.width &&
+        cropState.sourceCanvas.height === src.height &&
+        cropState.rect.w > 0 &&
+        cropState.rect.h > 0
+      ) {
+        const sx = Math.max(0, Math.min(src.width - 1, Math.round(cropState.rect.x)));
+        const sy = Math.max(0, Math.min(src.height - 1, Math.round(cropState.rect.y)));
+        const sw = Math.max(1, Math.min(src.width - sx, Math.round(cropState.rect.w)));
+        const sh = Math.max(1, Math.min(src.height - sy, Math.round(cropState.rect.h)));
+        const isCropped = sx > 0 || sy > 0 || sw < src.width || sh < src.height;
+        return { sx, sy, sw, sh, isCropped };
+      }
+      return { sx: 0, sy: 0, sw: src.width, sh: src.height, isCropped: false };
+    }
+
     function renderCropCanvas() {
       const canvas = document.getElementById('cropCanvas');
-      const src = cropState.sourceCanvas;
-      if (!canvas || !src) return;
+      const rawSrc = cropState.sourceCanvas;
+      if (!canvas || !rawSrc) return;
+      const src = cropState.previewMode === 'original' ? rawSrc : getCropDisplaySourceCanvas();
       const ctx = canvas.getContext('2d');
-      const imgW = src.width;
-      const imgH = src.height;
+      const imgW = rawSrc.width;
+      const imgH = rawSrc.height;
       const { x, y, w, h } = cropState.rect;
 
       if (cropState.previewMode === 'result' && w > 0 && h > 0) {
@@ -6379,7 +6450,7 @@
     }
 
     async function exportCropBlob(orig) {
-      const src = cropState.sourceCanvas;
+      const src = getCropDisplaySourceCanvas() || cropState.sourceCanvas;
       const sx = Math.max(0, Math.round(cropState.rect.x));
       const sy = Math.max(0, Math.round(cropState.rect.y));
       const sw = Math.max(1, Math.min(src.width - sx, Math.round(cropState.rect.w)));
@@ -7024,45 +7095,55 @@
       const src = mosaicState.sourceCanvas;
       const canvas = document.getElementById('mosaicCanvas');
       if (!src || !canvas) return;
+      const { sx, sy, sw, sh } = getActiveCropViewportForMosaic();
+      if (canvas.width !== sw || canvas.height !== sh) {
+        canvas.width = sw;
+        canvas.height = sh;
+      }
       const ctx = canvas.getContext('2d');
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.clearRect(0, 0, sw, sh);
 
       if (mosaicState.previewOriginal && !forceCensored) {
-        ctx.drawImage(src, 0, 0);
+        ctx.drawImage(src, sx, sy, sw, sh, 0, 0, sw, sh);
         return;
       }
 
       if (mosaicState.committedCanvas) {
-        ctx.drawImage(mosaicState.committedCanvas, 0, 0);
+        ctx.drawImage(mosaicState.committedCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
       } else {
+        ctx.save();
+        ctx.translate(-sx, -sy);
         ctx.drawImage(src, 0, 0);
         for (const op of mosaicState.ops) {
           applyMosaicOp(ctx, op);
         }
+        ctx.restore();
       }
       if (mosaicState.activeOp) {
+        ctx.save();
+        ctx.translate(-sx, -sy);
         applyMosaicOp(ctx, mosaicState.activeOp);
         if (mosaicState.activeOp.type === 'box') {
           const x = Math.min(mosaicState.activeOp.x1, mosaicState.activeOp.x2);
           const y = Math.min(mosaicState.activeOp.y1, mosaicState.activeOp.y2);
           const w = Math.abs(mosaicState.activeOp.x2 - mosaicState.activeOp.x1);
           const h = Math.abs(mosaicState.activeOp.y2 - mosaicState.activeOp.y1);
-          ctx.save();
           ctx.strokeStyle = '#10b981';
-          ctx.lineWidth = Math.max(2, Math.round(Math.max(canvas.width, canvas.height) / 350));
+          ctx.lineWidth = Math.max(2, Math.round(Math.max(sw, sh) / 350));
           ctx.setLineDash([8, 6]);
           ctx.strokeRect(x, y, w, h);
-          ctx.restore();
         }
+        ctx.restore();
       }
     }
 
     function getCanvasPoint(e) {
       const canvas = document.getElementById('mosaicCanvas');
       const rect = canvas.getBoundingClientRect();
+      const { sx, sy } = getActiveCropViewportForMosaic();
       return {
-        x: (e.clientX - rect.left) * (canvas.width / rect.width),
-        y: (e.clientY - rect.top) * (canvas.height / rect.height)
+        x: sx + (e.clientX - rect.left) * (canvas.width / rect.width),
+        y: sy + (e.clientY - rect.top) * (canvas.height / rect.height)
       };
     }
 
@@ -8178,10 +8259,10 @@
               ${afterClean ? `<p class="text-[11px] text-emerald-700 font-semibold">Xác minh hậu xử lý (fail-closed): 0 GPS, 0 hộp metadata, 0 track telemetry, thời gian đã đặt về 0. (Lưu ý: copy lossless không sửa chuỗi encoder nằm trong luồng video nén.)</p>` : ''}
               ${it.warning ? `<p class="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">${escapeHtml(it.warning)}</p>` : ''}
               <div class="flex flex-wrap items-center gap-2 pt-1">
-                <button type="button" data-server-action="download" data-url="${escapeHtml(it.downloadUrl)}" data-filename="${escapeHtml(it.filename)}" class="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition">
+                <button type="button" data-server-action="download" data-url="${escapeAttr(it.downloadUrl)}" data-filename="${escapeAttr(it.filename)}" class="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition">
                   <i data-lucide="download" class="w-3.5 h-3.5"></i> Tải bản sao sạch
                 </button>
-                <button type="button" data-server-action="copy" data-url="${escapeHtml(it.copyUrl)}" data-filename="${escapeHtml(it.filename)}" class="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold rounded-lg border border-emerald-200 bg-white hover:bg-emerald-50 text-emerald-800 transition">
+                <button type="button" data-server-action="copy" data-url="${escapeAttr(it.copyUrl)}" data-filename="${escapeAttr(it.filename)}" class="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold rounded-lg border border-emerald-200 bg-white hover:bg-emerald-50 text-emerald-800 transition">
                   <i data-lucide="clipboard-copy" class="w-3.5 h-3.5"></i> Copy tệp video (Cmd+V / Ctrl+V)
                 </button>
               </div>
@@ -8197,7 +8278,7 @@
 
         box.innerHTML = `
           <div class="text-xs font-semibold text-slate-800">
-            Hoàn tất: ${data.count} video sạch${data.failed ? `, ${data.failed} lỗi` : ''}. File gốc được giữ nguyên 100%.
+            Hoàn tất: ${Number(data.count) || 0} video sạch${Number(data.failed) ? `, ${Number(data.failed)} lỗi` : ''}. File gốc được giữ nguyên 100%.
           </div>
           ${itemsHtml}
           ${errorsHtml}
@@ -8816,12 +8897,12 @@
       listEl.innerHTML = vcState.regions.map((r) => {
         const isSel = r.id === vcState.selectedRegionId;
         return `
-          <div data-vc-select-id="${escapeHtml(r.id)}" class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer transition ${isSel ? 'border-emerald-400 bg-emerald-50/70' : 'border-slate-200 hover:bg-slate-50'}">
+          <div data-vc-select-id="${escapeAttr(r.id)}" class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer transition ${isSel ? 'border-emerald-400 bg-emerald-50/70' : 'border-slate-200 hover:bg-slate-50'}">
             <div class="min-w-0">
               <p class="font-semibold text-[11px] text-slate-900 truncate">${escapeHtml(r.label)} · <span class="text-indigo-700">${styleLabel(r.style)}</span></p>
               <p class="font-mono text-[10px] text-slate-500">${vcFormatTime(r.startTime)} → ${vcFormatTime(r.endTime)} (${r.keyframes.length} mốc)</p>
             </div>
-            <button type="button" data-vc-remove-id="${escapeHtml(r.id)}" class="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 shrink-0" title="Xóa vùng">
+            <button type="button" data-vc-remove-id="${escapeAttr(r.id)}" class="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 shrink-0" title="Xóa vùng">
               <i data-lucide="x" class="w-3.5 h-3.5"></i>
             </button>
           </div>
@@ -9240,8 +9321,8 @@
             <p class="font-bold text-emerald-800">Đã lưu MP4 che mờ: ${escapeHtml(data.filename)} (${escapeHtml(formatBytes(data.sizeBytes))})</p>
             <p class="font-mono text-[10px] text-slate-500 break-all">${escapeHtml(data.savedPath)}</p>
             <div class="flex flex-wrap gap-1.5 pt-1">
-              <button type="button" data-vc-server-act="download" data-url="${escapeHtml(data.downloadUrl)}" data-filename="${escapeHtml(data.filename)}" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">Tải MP4</button>
-              <button type="button" data-vc-server-act="copy" data-url="${escapeHtml(data.copyUrl)}" data-filename="${escapeHtml(data.filename)}" class="px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold">Copy tệp MP4</button>
+              <button type="button" data-vc-server-act="download" data-url="${escapeAttr(data.downloadUrl)}" data-filename="${escapeAttr(data.filename)}" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold">Tải MP4</button>
+              <button type="button" data-vc-server-act="copy" data-url="${escapeAttr(data.copyUrl)}" data-filename="${escapeAttr(data.filename)}" class="px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold">Copy tệp MP4</button>
             </div>
           </div>
         `;

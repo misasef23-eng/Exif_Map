@@ -631,7 +631,9 @@ $enc = [Convert]::FromBase64String($b64)
 $raw = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
 Write-Output ([BitConverter]::ToString($raw).Replace('-', '').ToLowerInvariant())
 "#;
-            let mut child = Command::new("powershell")
+            let ps_bin = crate::writer::resolve_trusted_executable("powershell")
+                .ok_or_else(|| "Không tìm thấy Windows PowerShell trong PATH hệ thống.".to_string())?;
+            let mut child = Command::new(&ps_bin)
                 .args(["-NoProfile", "-NonInteractive", "-Command", ps_unprotect])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -667,7 +669,9 @@ for ($i = 0; $i -lt 32; $i++) { $raw[$i] = [Convert]::ToByte($hex.Substring($i *
 $enc = [System.Security.Cryptography.ProtectedData]::Protect($raw, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
 Write-Output ([Convert]::ToBase64String($enc))
 "#;
-        let mut child = Command::new("powershell")
+        let ps_bin = crate::writer::resolve_trusted_executable("powershell")
+            .ok_or_else(|| "Không tìm thấy Windows PowerShell trong PATH hệ thống.".to_string())?;
+        let mut child = Command::new(&ps_bin)
             .args(["-NoProfile", "-NonInteractive", "-Command", ps_protect])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -863,7 +867,9 @@ Write-Output $result.Text
 
 #[cfg(target_os = "windows")]
 fn recognize_windows_ocr(image_path: &Path) -> Result<String, String> {
-    let mut cmd = Command::new("powershell");
+    let ps_bin = crate::writer::resolve_trusted_executable("powershell")
+        .ok_or_else(|| "Không tìm thấy Windows PowerShell trong PATH hệ thống.".to_string())?;
+    let mut cmd = Command::new(&ps_bin);
     cmd.env("EXIF_MAP_OCR_PATH", image_path).args([
         "-NoProfile",
         "-NonInteractive",
@@ -890,7 +896,9 @@ fn recognize_windows_ocr(image_path: &Path) -> Result<String, String> {
 
 #[cfg(target_os = "linux")]
 fn recognize_linux_tesseract(image_path: &Path) -> Result<String, String> {
-    let mut cmd = Command::new("tesseract");
+    let tesseract_bin = crate::writer::resolve_trusted_executable("tesseract")
+        .ok_or_else(|| "Chưa tìm thấy `tesseract` trong PATH hệ thống.".to_string())?;
+    let mut cmd = Command::new(&tesseract_bin);
     cmd.arg(image_path)
         .arg("stdout")
         .args(["-l", "vie+eng", "--psm", "3"]);

@@ -4,7 +4,7 @@ mod writer;
 use axum::{
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State},
-    http::{header, HeaderName, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -41,6 +41,7 @@ const CSP_NONCE_PLACEHOLDER: &str = "__EXIF_MAP_CSP_NONCE__";
 const MEDIA_SESSION_COOKIE_NAME: &str = "exif_map_session";
 // Giới hạn tài nguyên quét thư mục mặc định chống treo CPU/RAM trên thư mục quá lớn (đổi được qua biến môi trường).
 const DEFAULT_MAX_SCAN_FILES: usize = 10_000;
+const DEFAULT_MAX_SCAN_VIDEOS: usize = 2_000;
 const DEFAULT_MAX_SCAN_DEPTH: usize = 16;
 const DEFAULT_MAX_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
 // Cache OCR mặc định chỉ nằm trên RAM; khi bật lưu đĩa sẽ dùng ocr::default_encrypted_cache_path() (ChaCha20-Poly1305).
@@ -104,6 +105,7 @@ impl Drop for AtomicFlagResetGuard {
 struct SecurityConfig {
     port: u16,
     token: String,
+    boot_secret: String,
     media_cookie_token: String,
     csp_nonce: String,
 }
@@ -128,6 +130,7 @@ struct AppState {
     ocr_disk_lock: Arc<Mutex<()>>,
     ocr_cache_path: Option<PathBuf>,
     last_scanned_dir: Arc<RwLock<Option<PathBuf>>>,
+    allowed_root: Option<PathBuf>,
     clipboard_temp_dir: PathBuf,
     security: SecurityConfig,
 }
@@ -139,6 +142,7 @@ impl AppState {
     }
 
     fn new_with_ocr_persist(port: u16, token: String, persist_disk: bool) -> Self {
+        let boot_secret = generate_random_token();
         let csp_nonce = generate_random_token();
         let media_cookie_token = generate_random_token();
         // Sinh hậu tố ngẫu nhiên độc lập (không tái sử dụng csp_nonce xuất hiện trong HTML)
@@ -158,14 +162,25 @@ impl AppState {
             ocr_disk_lock: Arc::new(Mutex::new(())),
             ocr_cache_path: None,
             last_scanned_dir: Arc::new(RwLock::new(None)),
+            allowed_root: None,
             clipboard_temp_dir,
             security: SecurityConfig {
                 port,
                 token,
+                boot_secret,
                 media_cookie_token,
                 csp_nonce,
             },
         }
+    }
+
+    fn with_allowed_root(mut self, root: Option<PathBuf>) -> Self {
+        self.allowed_root = root;
+        self
+    }
+
+    fn ensure_within_allowed_root(&self, canonical_target: &Path) -> Result<(), String> {
+        ensure_path_within_root(canonical_target, self.allowed_root.as_deref())
     }
 
     #[allow(dead_code)]
@@ -309,10 +324,17 @@ struct Geometry {
     coordinates: Vec<f64>,
 }
 
+#[derive(Clone, Copy, Default, Debug)]
+struct GeoJsonOptions {
+    include_path: bool,
+    include_ocr: bool,
+}
+
 #[derive(Serialize)]
 struct Properties {
     filename: String,
-    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     datetime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -405,9 +427,22 @@ fn is_media_direct_get(path: &str) -> bool {
     false
 }
 
-/// Trích xuất giá trị cookie theo tên chính xác từ các header `Cookie` của yêu cầu HTTP.
-fn extract_cookie_value<'a>(req: &'a Request, cookie_name: &str) -> Option<&'a str> {
-    for header_val in req.headers().get_all(header::COOKIE) {
+/// Kiểm tra đường dẫn đã chuẩn hóa nằm trong thư mục gốc `--root` (nếu có cấu hình).
+fn ensure_path_within_root(canonical_target: &Path, allowed_root: Option<&Path>) -> Result<(), String> {
+    if let Some(root) = allowed_root {
+        if !canonical_target.starts_with(root) {
+            return Err(format!(
+                "Đường dẫn bị từ chối vì nằm ngoài thư mục gốc cho phép (--root: {}).",
+                root.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Trích xuất giá trị cookie theo tên chính xác từ `HeaderMap`.
+fn extract_cookie_from_headers<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
+    for header_val in headers.get_all(header::COOKIE) {
         let Ok(raw) = header_val.to_str() else {
             continue;
         };
@@ -421,6 +456,11 @@ fn extract_cookie_value<'a>(req: &'a Request, cookie_name: &str) -> Option<&'a s
         }
     }
     None
+}
+
+/// Trích xuất giá trị cookie theo tên chính xác từ các header `Cookie` của yêu cầu HTTP.
+fn extract_cookie_value<'a>(req: &'a Request, cookie_name: &str) -> Option<&'a str> {
+    extract_cookie_from_headers(req.headers(), cookie_name)
 }
 
 /// Middleware bảo vệ toàn bộ route `/api/*` (100% có xác thực phiên, không còn ngoại lệ mở):
@@ -586,12 +626,16 @@ enum LaunchMode {
     Server {
         port: u16,
         persist_ocr_cache: bool,
+        allowed_root: Option<String>,
+        no_open: bool,
     },
     Cli {
         input: String,
         output: Option<String>,
         ocr_query: Option<String>,
         persist_ocr_cache: bool,
+        include_path: bool,
+        include_ocr: bool,
     },
 }
 
@@ -603,6 +647,10 @@ fn parse_launch_args(args: &[String]) -> Result<LaunchMode, String> {
     let mut explicit_serve = false;
     let mut port: u16 = 3030;
     let mut persist_ocr_cache = false;
+    let mut allowed_root: Option<String> = None;
+    let mut no_open = false;
+    let mut include_path = false;
+    let mut include_ocr = false;
     let mut ocr_query: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
 
@@ -619,6 +667,23 @@ fn parse_launch_args(args: &[String]) -> Result<LaunchMode, String> {
             }
             "--persist-ocr-cache" => {
                 persist_ocr_cache = true;
+            }
+            "--root" => {
+                let Some(dir) = args.get(i + 1) else {
+                    return Err("Thiếu đường dẫn thư mục sau cờ --root.".to_string());
+                };
+                allowed_root = Some(dir.clone());
+                i += 2;
+                continue;
+            }
+            "--no-open" => {
+                no_open = true;
+            }
+            "--include-path" => {
+                include_path = true;
+            }
+            "--include-ocr" => {
+                include_ocr = true;
             }
             "--ocr" => {
                 let Some(q) = args.get(i + 1) else {
@@ -648,6 +713,8 @@ fn parse_launch_args(args: &[String]) -> Result<LaunchMode, String> {
         return Ok(LaunchMode::Server {
             port,
             persist_ocr_cache,
+            allowed_root,
+            no_open,
         });
     }
 
@@ -660,6 +727,8 @@ fn parse_launch_args(args: &[String]) -> Result<LaunchMode, String> {
         output,
         ocr_query,
         persist_ocr_cache,
+        include_path,
+        include_ocr,
     })
 }
 
@@ -668,14 +737,14 @@ async fn main() {
     let args: Vec<String> = env::args().collect();
     let program = args.first().map(|s| s.as_str()).unwrap_or("exif_map");
 
-    let (port, persist_ocr_cache) = match parse_launch_args(&args[1..]) {
+    let (port, persist_ocr_cache, allowed_root_arg, no_open) = match parse_launch_args(&args[1..]) {
         Ok(LaunchMode::Help) => {
             eprintln!("Exif_Map — Quản lý ảnh EXIF, OCR gốc hệ điều hành, xóa/che mờ bản sao & xuất GeoJSON (không sửa file gốc)");
-            eprintln!("  Chế độ Web UI: {program} [--serve [port]] [--persist-ocr-cache]");
+            eprintln!("  Chế độ Web UI: {program} [--serve [port]] [--root <thu_muc_goc>] [--persist-ocr-cache] [--no-open]");
             eprintln!(
-                "  Chế độ CLI:    {program} <file_hoac_thu_muc> [output.geojson] [--ocr \"tu khoa\"] [--persist-ocr-cache]"
+                "  Chế độ CLI:    {program} <file_hoac_thu_muc> [output.geojson] [--ocr \"tu khoa\"] [--persist-ocr-cache] [--include-path] [--include-ocr]"
             );
-            eprintln!("  Lưu ý: Mặc định cache OCR chỉ lưu trên RAM (không ghi ổ cứng). Thêm --persist-ocr-cache (hoặc bật trên Web UI) để lưu mã hóa AEAD vào thư mục Cache hệ điều hành.");
+            eprintln!("  Lưu ý: Mặc định cache OCR chỉ lưu trên RAM và GeoJSON ẩn path/ocr_text để bảo vệ riêng tư.");
             process::exit(0);
         }
         Ok(LaunchMode::Cli {
@@ -683,22 +752,51 @@ async fn main() {
             output,
             ocr_query,
             persist_ocr_cache,
+            include_path,
+            include_ocr,
         }) => {
-            run_cli(&input, output.as_deref(), ocr_query, persist_ocr_cache);
+            run_cli(
+                &input,
+                output.as_deref(),
+                ocr_query,
+                persist_ocr_cache,
+                GeoJsonOptions {
+                    include_path,
+                    include_ocr,
+                },
+            );
             return;
         }
         Ok(LaunchMode::Server {
             port,
             persist_ocr_cache,
-        }) => (port, persist_ocr_cache),
+            allowed_root,
+            no_open,
+        }) => (port, persist_ocr_cache, allowed_root, no_open),
         Err(err) => {
             eprintln!("Lỗi tham số: {err}");
             process::exit(2);
         }
     };
 
+    let allowed_root = match allowed_root_arg {
+        Some(raw_root) => match fs::canonicalize(&raw_root) {
+            Ok(canon) if canon.is_dir() => Some(canon),
+            Ok(_) => {
+                eprintln!("Lỗi --root: '{}' không phải là thư mục hợp lệ.", raw_root);
+                process::exit(2);
+            }
+            Err(err) => {
+                eprintln!("Lỗi --root: Không tìm thấy thư mục '{}' ({err}).", raw_root);
+                process::exit(2);
+            }
+        },
+        None => None,
+    };
+
     let token = generate_random_token();
-    let state = AppState::new_with_ocr_persist(port, token, persist_ocr_cache);
+    let state = AppState::new_with_ocr_persist(port, token, persist_ocr_cache)
+        .with_allowed_root(allowed_root.clone());
 
     if persist_ocr_cache {
         match ocr::default_encrypted_cache_path()
@@ -738,6 +836,7 @@ async fn main() {
     let session_clip_dir = state.clipboard_temp_dir.clone();
     cleanup_stale_clipboard_dirs(&session_clip_dir);
 
+    let boot_secret = state.security.boot_secret.clone();
     let app = build_router(state);
 
     let addr = format!("127.0.0.1:{port}");
@@ -745,8 +844,16 @@ async fn main() {
         .await
         .expect("Không thể mở cổng local server");
 
-    eprintln!("Exif_Map Web UI (không sửa file gốc) đang chạy tại: http://{addr}");
+    let launch_url = format!("http://{addr}/?boot={boot_secret}");
+    eprintln!("Exif_Map Web UI (không sửa file gốc) đang chạy tại: {launch_url}");
+    if let Some(ref root) = allowed_root {
+        eprintln!("Giới hạn phạm vi truy cập (--root): {}", root.display());
+    }
+    eprintln!("(Giữ bí mật liên kết ?boot=... này trên máy dùng chung; trình duyệt sẽ tự ẩn mã khỏi thanh địa chỉ sau khi mở.)");
     eprintln!("Nhấn Ctrl+C để dừng server.");
+    if !no_open {
+        open_url_in_default_browser(&launch_url);
+    }
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -758,6 +865,88 @@ async fn main() {
         .unwrap_or(false)
     {
         let _ = fs::remove_dir_all(&session_clip_dir);
+    }
+}
+
+fn open_url_in_default_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let launcher = ("open", vec![url.to_string()]);
+    #[cfg(target_os = "windows")]
+    let launcher = (
+        "rundll32",
+        vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()],
+    );
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let launcher = ("xdg-open", vec![url.to_string()]);
+
+    let (bin, args) = launcher;
+    if let Some(resolved) = writer::resolve_trusted_executable(bin) {
+        let _ = process::Command::new(&resolved)
+            .args(&args)
+            .stdin(process::Stdio::null())
+            .stdout(process::Stdio::null())
+            .stderr(process::Stdio::null())
+            .spawn();
+    }
+}
+
+fn parse_clipboard_dir_pid(dir_name: &str) -> Option<u32> {
+    let rest = dir_name.strip_prefix("exif_map_clip_")?;
+    let pid_str = rest.split('_').next()?;
+    pid_str.parse::<u32>().ok()
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let kill_bin = writer::resolve_trusted_executable("kill")
+            .unwrap_or_else(|| PathBuf::from("/bin/kill"));
+        match process::Command::new(&kill_bin)
+            .args(["-0", &pid.to_string()])
+            .stdin(process::Stdio::null())
+            .stdout(process::Stdio::null())
+            .stderr(process::Stdio::piped())
+            .output()
+        {
+            Ok(out) => {
+                if out.status.success() {
+                    return true;
+                }
+                let err = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                err.contains("not permitted") || err.contains("eperm")
+            }
+            Err(_) => true, // Bảo thủ: không xóa nếu không kiểm tra được PID
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let Some(tasklist_bin) = writer::resolve_trusted_executable("tasklist") else {
+            return true;
+        };
+        let filter = format!("PID eq {pid}");
+        match process::Command::new(&tasklist_bin)
+            .args(["/FI", &filter, "/NH"])
+            .stdin(process::Stdio::null())
+            .stderr(process::Stdio::null())
+            .output()
+        {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let pid_str = pid.to_string();
+                stdout.split_whitespace().any(|tok| tok == pid_str)
+            }
+            Err(_) => true,
+        }
     }
 }
 
@@ -774,6 +963,12 @@ fn cleanup_stale_clipboard_dirs(current_session_dir: &Path) {
             };
             if name != "exif_map_clipboard" && !name.starts_with("exif_map_clip_") {
                 continue;
+            }
+            // Không xóa thư mục tạm của một tiến trình Exif_Map khác đang chạy song song
+            if let Some(pid) = parse_clipboard_dir_pid(&name) {
+                if is_pid_alive(pid) {
+                    continue;
+                }
             }
             if fs::symlink_metadata(&path)
                 .map(|m| m.is_dir() && !m.file_type().is_symlink())
@@ -822,7 +1017,41 @@ async fn shutdown_signal() {
     eprintln!("\nĐang tắt server và dọn sạch tệp tạm phiên...");
 }
 
-async fn serve_index(State(state): State<AppState>) -> impl IntoResponse {
+#[derive(Deserialize, Default)]
+struct IndexBootQuery {
+    boot: Option<String>,
+}
+
+async fn serve_index(
+    State(state): State<AppState>,
+    Query(query): Query<IndexBootQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let has_valid_boot = query
+        .boot
+        .as_deref()
+        .map(|b| constant_time_eq(b.as_bytes(), state.security.boot_secret.as_bytes()))
+        .unwrap_or(false);
+    let has_valid_session_cookie =
+        extract_cookie_from_headers(&headers, MEDIA_SESSION_COOKIE_NAME)
+            .map(|v| constant_time_eq(v.as_bytes(), state.security.media_cookie_token.as_bytes()))
+            .unwrap_or(false);
+
+    if !has_valid_boot && !has_valid_session_cookie {
+        return (
+            StatusCode::FORBIDDEN,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            Html(
+                "<!doctype html><html lang=\"vi\"><head><meta charset=\"utf-8\"><title>Exif_Map — Cần liên kết khởi chạy</title></head><body style=\"font-family:system-ui,sans-serif;max-width:560px;margin:64px auto;padding:0 20px;color:#0f172a;line-height:1.6\"><h2>403 — Phiên chưa được xác thực</h2><p>Để bảo vệ dữ liệu trên máy dùng chung, Exif_Map chỉ cấp phiên truy cập thông qua liên kết chứa mã khởi chạy <code>?boot=...</code> in trong cửa sổ Terminal khi khởi động server.</p><p>Hãy mở lại đúng đường dẫn có tham số <code>?boot=...</code> từ Terminal (sau lần mở đầu tiên, trình duyệt sẽ lưu cookie phiên cục bộ để bạn có thể tải lại trang bình thường).</p></body></html>"
+                    .to_string(),
+            ),
+        )
+            .into_response();
+    }
+
     let nonce = &state.security.csp_nonce;
     let rendered = INDEX_HTML
         .replace(TOKEN_PLACEHOLDER, &state.security.token)
@@ -831,7 +1060,7 @@ async fn serve_index(State(state): State<AppState>) -> impl IntoResponse {
         "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://server.arcgisonline.com; media-src 'self' blob: data:; connect-src 'self' blob: data:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     );
     let session_cookie = format!(
-        "{MEDIA_SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/api/",
+        "{MEDIA_SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
         state.security.media_cookie_token
     );
     (
@@ -843,6 +1072,7 @@ async fn serve_index(State(state): State<AppState>) -> impl IntoResponse {
         ],
         Html(rendered),
     )
+        .into_response()
 }
 
 async fn serve_vendor_tailwind() -> impl IntoResponse {
@@ -921,6 +1151,7 @@ async fn api_scan_folder(
 
     let limits = ScanLimits::from_env();
     let raw_owned = raw.to_string();
+    let allowed_root = state.allowed_root.clone();
     let cache_snapshot = state
         .ocr_cache
         .read()
@@ -933,13 +1164,25 @@ async fn api_scan_folder(
         truncated: bool,
         skipped_oversize: usize,
     }
+    enum ScanTaskError {
+        BadRequest(String),
+        Forbidden(String),
+    }
     let scan_task = tokio::task::spawn_blocking(
-        move || -> Result<ScanTaskResult, String> {
-            let canonical = fs::canonicalize(&raw_owned)
-                .map_err(|_| "Không tìm thấy đường dẫn thư mục hoặc tệp ảnh.".to_string())?;
+        move || -> Result<ScanTaskResult, ScanTaskError> {
+            let canonical = fs::canonicalize(&raw_owned).map_err(|_| {
+                ScanTaskError::BadRequest(
+                    "Không tìm thấy đường dẫn thư mục hoặc tệp ảnh.".to_string(),
+                )
+            })?;
+
+            ensure_path_within_root(&canonical, allowed_root.as_deref())
+                .map_err(ScanTaskError::Forbidden)?;
 
             if !canonical.is_dir() && !(canonical.is_file() && is_supported_image(&canonical)) {
-                return Err("Đường dẫn phải là thư mục hoặc tệp ảnh hợp lệ.".to_string());
+                return Err(ScanTaskError::BadRequest(
+                    "Đường dẫn phải là thư mục hoặc tệp ảnh hợp lệ.".to_string(),
+                ));
             }
 
             let scanned_dir = if canonical.is_dir() {
@@ -993,7 +1236,14 @@ async fn api_scan_folder(
         skipped_oversize,
     } = match scan_task {
         Ok(Ok(res)) => res,
-        Ok(Err(err)) => {
+        Ok(Err(ScanTaskError::Forbidden(err))) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": err })),
+            )
+                .into_response();
+        }
+        Ok(Err(ScanTaskError::BadRequest(err))) => {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": err })),
@@ -1112,7 +1362,15 @@ struct VideoStripResponse {
     errors: Vec<VideoStripError>,
 }
 
-fn collect_video_paths(root: &Path) -> Vec<PathBuf> {
+fn max_scan_videos_from_env() -> usize {
+    env::var("EXIF_MAP_MAX_SCAN_VIDEOS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MAX_SCAN_VIDEOS)
+}
+
+fn collect_video_paths_with_limits(root: &Path, max_videos: usize, max_depth: usize) -> Vec<PathBuf> {
     if root.is_file() {
         return if is_supported_video(root) {
             vec![root.to_path_buf()]
@@ -1121,8 +1379,10 @@ fn collect_video_paths(root: &Path) -> Vec<PathBuf> {
         };
     }
 
-    let mut out: Vec<PathBuf> = WalkDir::new(root)
+    let mut out = Vec::new();
+    for entry in WalkDir::new(root)
         .follow_links(false)
+        .max_depth(max_depth)
         .into_iter()
         .filter_entry(|e| {
             if e.file_type().is_dir() {
@@ -1132,14 +1392,27 @@ fn collect_video_paths(root: &Path) -> Vec<PathBuf> {
             true
         })
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file() && is_supported_video(e.path()))
-        .map(|e| e.into_path())
-        .collect();
+    {
+        if entry.file_type().is_file() && is_supported_video(entry.path()) {
+            if out.len() >= max_videos {
+                break;
+            }
+            out.push(entry.into_path());
+        }
+    }
     out.sort();
     out
 }
 
-async fn api_inspect_video(Json(payload): Json<VideoInspectRequest>) -> impl IntoResponse {
+fn collect_video_paths(root: &Path) -> Vec<PathBuf> {
+    let limits = ScanLimits::from_env();
+    collect_video_paths_with_limits(root, max_scan_videos_from_env(), limits.max_depth)
+}
+
+async fn api_inspect_video(
+    State(state): State<AppState>,
+    Json(payload): Json<VideoInspectRequest>,
+) -> impl IntoResponse {
     let raw = payload.path.trim();
     if raw.is_empty() {
         return (
@@ -1159,6 +1432,14 @@ async fn api_inspect_video(Json(payload): Json<VideoInspectRequest>) -> impl Int
                 .into_response();
         }
     };
+
+    if let Err(err) = state.ensure_within_allowed_root(&canonical) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response();
+    }
 
     if !canonical.is_file() || !is_supported_video(&canonical) {
         return (
@@ -1207,6 +1488,14 @@ async fn api_strip_video(
                 .into_response();
         }
     };
+
+    if let Err(err) = state.ensure_within_allowed_root(&canonical) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response();
+    }
 
     let is_single_file = canonical.is_file();
     if !canonical.is_dir() && !(is_single_file && is_supported_video(&canonical)) {
@@ -1358,6 +1647,14 @@ async fn api_censor_video(
                 .into_response();
         }
     };
+
+    if let Err(err) = state.ensure_within_allowed_root(&canonical) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response();
+    }
 
     if !canonical.is_file() || !is_supported_video(&canonical) {
         return (
@@ -2573,13 +2870,33 @@ async fn api_copy_uploaded_to_clipboard(
     }
 }
 
-async fn api_geojson(State(state): State<AppState>) -> impl IntoResponse {
+#[derive(Deserialize, Default)]
+struct GeoJsonQuery {
+    include_path: Option<String>,
+    include_ocr: Option<String>,
+}
+
+fn parse_truthy_param(val: Option<&str>) -> bool {
+    matches!(
+        val.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+async fn api_geojson(
+    State(state): State<AppState>,
+    Query(query): Query<GeoJsonQuery>,
+) -> impl IntoResponse {
+    let opts = GeoJsonOptions {
+        include_path: parse_truthy_param(query.include_path.as_deref()),
+        include_ocr: parse_truthy_param(query.include_ocr.as_deref()),
+    };
     let features: Vec<Feature> = state
         .photos
         .read()
         .map(|g| {
             g.iter()
-                .filter_map(|p| record_to_feature(&p.record))
+                .filter_map(|p| record_to_feature(&p.record, opts))
                 .collect()
         })
         .unwrap_or_default();
@@ -2595,6 +2912,7 @@ fn run_cli(
     output_arg: Option<&str>,
     ocr_query: Option<String>,
     persist_ocr_cache: bool,
+    geojson_opts: GeoJsonOptions,
 ) {
     let input_path = Path::new(input_arg);
     if !input_path.exists() {
@@ -2693,7 +3011,7 @@ fn run_cli(
             rec.ocr_text = if text.is_empty() { None } else { Some(text) };
         }
 
-        match record_to_feature(&rec) {
+        match record_to_feature(&rec, geojson_opts) {
             Some(f) => features.push(f),
             None => skipped += 1,
         }
@@ -2734,7 +3052,7 @@ fn run_cli(
     }
 }
 
-fn record_to_feature(rec: &PhotoRecord) -> Option<Feature> {
+fn record_to_feature(rec: &PhotoRecord, opts: GeoJsonOptions) -> Option<Feature> {
     let (lat, lon) = (rec.lat?, rec.lon?);
     let mut coordinates = vec![lon, lat];
     if let Some(alt) = rec.altitude {
@@ -2748,12 +3066,20 @@ fn record_to_feature(rec: &PhotoRecord) -> Option<Feature> {
         },
         properties: Properties {
             filename: rec.filename.clone(),
-            path: rec.path.clone(),
+            path: if opts.include_path {
+                Some(rec.path.clone())
+            } else {
+                None
+            },
             datetime: rec.datetime.clone(),
             camera_make: rec.camera_make.clone(),
             camera_model: rec.camera_model.clone(),
             altitude: rec.altitude,
-            ocr_text: rec.ocr_text.clone(),
+            ocr_text: if opts.include_ocr {
+                rec.ocr_text.clone()
+            } else {
+                None
+            },
         },
     })
 }
@@ -3050,7 +3376,10 @@ mod tests {
             .expect("Không thể bind cổng ngẫu nhiên");
         let port = listener.local_addr().unwrap().port();
         let token = generate_random_token();
-        let app = build_router(AppState::new(port, token.clone()));
+        let state = AppState::new(port, token.clone());
+        let boot_secret = state.security.boot_secret.clone();
+        let media_cookie = state.security.media_cookie_token.clone();
+        let app = build_router(state);
 
         let server_handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -3117,9 +3446,29 @@ mod tests {
         .await;
         assert!(r_index_evil_host.starts_with("HTTP/1.1 403"));
 
-        let r_index = send_raw_http(
+        // GET / không có ?boot= hoặc cookie phiên -> phải chặn 403 và không lộ token
+        let r_index_no_boot = send_raw_http(
             port,
             format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_index_no_boot.starts_with("HTTP/1.1 403"));
+        assert!(!r_index_no_boot.contains(&token));
+        assert!(!r_index_no_boot.to_ascii_lowercase().contains("set-cookie:"));
+
+        // GET / với ?boot= sai -> 403
+        let r_index_bad_boot = send_raw_http(
+            port,
+            format!("GET /?boot=wrong_secret HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_index_bad_boot.starts_with("HTTP/1.1 403"));
+        assert!(!r_index_bad_boot.contains(&token));
+
+        // GET / với ?boot= hợp lệ -> 200 + cấp token & cookie phiên
+        let r_index = send_raw_http(
+            port,
+            format!("GET /?boot={boot_secret} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
         )
         .await;
         assert!(r_index.starts_with("HTTP/1.1 200"));
@@ -3127,6 +3476,15 @@ mod tests {
         assert!(r_index.contains(&token));
         assert!(!r_index.contains(TOKEN_PLACEHOLDER));
         assert!(!r_index.contains(CSP_NONCE_PLACEHOLDER));
+
+        // Tải lại GET / (không có ?boot=) nhưng có cookie phiên hợp lệ -> 200
+        let r_index_reload = send_raw_http(
+            port,
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: exif_map_session={media_cookie}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(r_index_reload.starts_with("HTTP/1.1 200"));
+        assert!(r_index_reload.contains(&token));
 
         let r_vendor = send_raw_http(
             port,
@@ -3574,21 +3932,27 @@ mod tests {
             parse_launch_args(&to_vec(&[])),
             Ok(LaunchMode::Server {
                 port: 3030,
-                persist_ocr_cache: false
+                persist_ocr_cache: false,
+                allowed_root: None,
+                no_open: false,
             })
         );
         assert_eq!(
-            parse_launch_args(&to_vec(&["--persist-ocr-cache"])),
+            parse_launch_args(&to_vec(&["--persist-ocr-cache", "--root", "/tmp/photos", "--no-open"])),
             Ok(LaunchMode::Server {
                 port: 3030,
-                persist_ocr_cache: true
+                persist_ocr_cache: true,
+                allowed_root: Some("/tmp/photos".to_string()),
+                no_open: true,
             })
         );
         assert_eq!(
             parse_launch_args(&to_vec(&["--serve", "8080", "--persist-ocr-cache"])),
             Ok(LaunchMode::Server {
                 port: 8080,
-                persist_ocr_cache: true
+                persist_ocr_cache: true,
+                allowed_root: None,
+                no_open: false,
             })
         );
         // Lỗi P2 cũ: đặt --persist-ocr-cache trước đường dẫn giờ phải vào đúng chế độ CLI
@@ -3598,7 +3962,9 @@ mod tests {
                 input: "/duong/dan/anh".to_string(),
                 output: None,
                 ocr_query: None,
-                persist_ocr_cache: true
+                persist_ocr_cache: true,
+                include_path: false,
+                include_ocr: false,
             })
         );
         assert_eq!(
@@ -3607,13 +3973,17 @@ mod tests {
                 "out.geojson",
                 "--ocr",
                 "hà nội",
-                "--persist-ocr-cache"
+                "--persist-ocr-cache",
+                "--include-path",
+                "--include-ocr"
             ])),
             Ok(LaunchMode::Cli {
                 input: "/duong/dan/anh".to_string(),
                 output: Some("out.geojson".to_string()),
                 ocr_query: Some("hà nội".to_string()),
-                persist_ocr_cache: true
+                persist_ocr_cache: true,
+                include_path: true,
+                include_ocr: true,
             })
         );
         assert_eq!(parse_launch_args(&to_vec(&["--help"])), Ok(LaunchMode::Help));
@@ -3625,6 +3995,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let token = generate_random_token();
         let state = AppState::new(port, token.clone());
+        let boot_secret = state.security.boot_secret.clone();
         let media_cookie = state.security.media_cookie_token.clone();
 
         let tmp_dir = env::temp_dir().join(format!("exif_map_media_auth_{}", next_unique_id("m")));
@@ -3662,10 +4033,10 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        // 1. GET / phải cấp cookie phiên HttpOnly; SameSite=Strict; Path=/api/
+        // 1. GET /?boot=... phải cấp cookie phiên HttpOnly; SameSite=Strict; Path=/
         let r_index = send_raw_http(
             port,
-            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+            format!("GET /?boot={boot_secret} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
         )
         .await;
         assert!(r_index.starts_with("HTTP/1.1 200"));
@@ -3673,7 +4044,7 @@ mod tests {
         assert!(r_index_lc.contains("set-cookie: exif_map_session="));
         assert!(r_index_lc.contains("httponly"));
         assert!(r_index_lc.contains("samesite=strict"));
-        assert!(r_index_lc.contains("path=/api/"));
+        assert!(r_index_lc.contains("path=/"));
 
         // 2. GET /api/photo/media-0 không có cookie lẫn token -> 401 (đã bỏ ngoại lệ mở)
         let r_no_auth = send_raw_http(
@@ -3862,5 +4233,70 @@ mod tests {
             rendered.contains("'__EXIF_MAP_' + 'TOKEN__'"),
             "getApiToken() phải tách chuỗi so sánh để không bị .replace() thay nhầm thành token thật"
         );
+    }
+
+    #[test]
+    fn test_geojson_privacy_defaults_and_opt_in() {
+        let rec = PhotoRecord {
+            id: "p1".to_string(),
+            filename: "demo.jpg".to_string(),
+            path: "/Users/alice/Secret/demo.jpg".to_string(),
+            size_bytes: 1234,
+            thumb_url: "/api/photo/p1".to_string(),
+            lat: Some(21.0285),
+            lon: Some(105.8542),
+            altitude: Some(12.0),
+            datetime: Some("2026-01-01T10:00:00".to_string()),
+            camera_make: Some("Canon".to_string()),
+            camera_model: Some("EOS R6".to_string()),
+            focal_length: None,
+            f_number: None,
+            iso: None,
+            ocr_text: Some("CCCD 012345678901".to_string()),
+            ocr_status: "done".to_string(),
+        };
+
+        let default_feat = record_to_feature(&rec, GeoJsonOptions::default()).unwrap();
+        let default_json = serde_json::to_string(&default_feat).unwrap();
+        assert!(!default_json.contains("/Users/alice/Secret/demo.jpg"));
+        assert!(!default_json.contains("CCCD 012345678901"));
+        assert!(default_json.contains("demo.jpg"));
+
+        let opt_in_feat = record_to_feature(
+            &rec,
+            GeoJsonOptions {
+                include_path: true,
+                include_ocr: true,
+            },
+        )
+        .unwrap();
+        let opt_in_json = serde_json::to_string(&opt_in_feat).unwrap();
+        assert!(opt_in_json.contains("/Users/alice/Secret/demo.jpg"));
+        assert!(opt_in_json.contains("CCCD 012345678901"));
+    }
+
+    #[test]
+    fn test_allowed_root_enforces_path_boundary() {
+        let root = PathBuf::from("/tmp/exif_map_allowed_root");
+        let inside = root.join("sub").join("a.jpg");
+        let outside = PathBuf::from("/tmp/other_dir/b.jpg");
+        assert!(ensure_path_within_root(&inside, Some(&root)).is_ok());
+        assert!(ensure_path_within_root(&outside, Some(&root)).is_err());
+        assert!(ensure_path_within_root(&outside, None).is_ok());
+    }
+
+    #[test]
+    fn test_parse_clipboard_dir_pid_and_video_cap() {
+        assert_eq!(parse_clipboard_dir_pid("exif_map_clip_4242_abcdef"), Some(4242));
+        assert_eq!(parse_clipboard_dir_pid("exif_map_clipboard"), None);
+
+        let tmp = env::temp_dir().join(format!("exif_map_vid_cap_{}", next_unique_id("v")));
+        fs::create_dir_all(&tmp).unwrap();
+        for i in 0..5 {
+            fs::write(tmp.join(format!("clip_{i}.mp4")), b"fake").unwrap();
+        }
+        let capped = collect_video_paths_with_limits(&tmp, 3, 4);
+        assert_eq!(capped.len(), 3);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -319,6 +319,12 @@ fn is_executable_file(path: &Path) -> bool {
 
 /// Tìm đường dẫn tuyệt đối của binary trong `PATH`, bỏ qua mọi thư mục tương đối (như `.`)
 /// để chống PATH hijacking khi chạy trong thư mục không tin cậy.
+/// Tìm đường dẫn tuyệt đối của binary trong `PATH` hiện tại, bỏ qua mọi thư mục tương đối (như `.`).
+pub(crate) fn resolve_trusted_executable(program: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    resolve_executable_in_path_from(program, &path_var)
+}
+
 fn resolve_executable_in_path_from(program: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
     for dir in std::env::split_paths(path_var) {
         if !dir.is_absolute() {
@@ -1568,7 +1574,9 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
-        let mut cmd = Command::new("osascript");
+        let osascript_bin = resolve_trusted_executable("osascript")
+            .ok_or_else(|| "Không tìm thấy lệnh hệ thống osascript trong PATH.".to_string())?;
+        let mut cmd = Command::new(&osascript_bin);
         cmd.arg("-e")
             .arg("on run argv\nset the clipboard to (POSIX file (item 1 of argv))\nend run")
             .arg("--")
@@ -1585,7 +1593,9 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
     {
         let raw = canonical.to_string_lossy();
         let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-        let mut cmd = Command::new("powershell");
+        let ps_bin = resolve_trusted_executable("powershell")
+            .ok_or_else(|| "Không tìm thấy PowerShell trong PATH hệ thống.".to_string())?;
+        let mut cmd = Command::new(&ps_bin);
         cmd.args([
             "-NoProfile",
             "-STA",
@@ -1611,7 +1621,10 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
             ("xclip", &["-selection", "clipboard", "-t", "text/uri-list"]),
         ];
         for (bin, args) in candidates {
-            if let Ok(mut child) = Command::new(bin)
+            let Some(resolved_bin) = resolve_trusted_executable(bin) else {
+                continue;
+            };
+            if let Ok(mut child) = Command::new(&resolved_bin)
                 .args(*args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -2115,10 +2128,13 @@ fn enrich_summary_with_ffprobe(path: &Path, summary: &mut VideoMetadataSummary) 
     cmd.args([
         "-v",
         "quiet",
+        "-protocol_whitelist",
+        "file",
         "-print_format",
         "json",
         "-show_format",
         "-show_streams",
+        "-i",
     ])
     .arg(path);
     let Ok(output) = run_command_with_timeout(&mut cmd, Duration::from_secs(30), "ffprobe") else {
@@ -2315,7 +2331,7 @@ pub fn strip_video_metadata_copy_with_options(
         }
 
         let mut cmd = Command::new(&ffmpeg_bin);
-        cmd.args(["-n", "-v", "error", "-i"])
+        cmd.args(["-n", "-v", "error", "-protocol_whitelist", "file", "-i"])
             .arg(src_path)
             .args([
                 "-map",
@@ -2385,7 +2401,7 @@ pub fn strip_video_metadata_copy_with_options(
     // Tầng 1: Ưu tiên ffmpeg lossless remux (sạch nhất, hỗ trợ cả MP4/MOV/MKV/WebM/AVI và cắt track dữ liệu ẩn)
     if let Some(ffmpeg_bin) = ffmpeg_binary() {
         let mut cmd = Command::new(&ffmpeg_bin);
-        cmd.args(["-n", "-v", "error", "-i"])
+        cmd.args(["-n", "-v", "error", "-protocol_whitelist", "file", "-i"])
             .arg(src_path)
             .args([
                 "-map",
@@ -2522,11 +2538,14 @@ pub fn probe_video_dimensions(path: &Path) -> Result<(u32, u32), String> {
     cmd.args([
         "-v",
         "quiet",
+        "-protocol_whitelist",
+        "file",
         "-print_format",
         "json",
         "-show_streams",
         "-select_streams",
         "v:0",
+        "-i",
     ])
     .arg(path);
     let output = run_command_with_timeout(&mut cmd, Duration::from_secs(30), "ffprobe")?;
@@ -2849,7 +2868,7 @@ pub fn censor_video_copy(
         "Không tìm thấy ffmpeg trong PATH hệ thống. Hãy cài đặt ffmpeg để xuất video che mờ.".to_string()
     })?;
     let mut cmd = Command::new(&ffmpeg_bin);
-    cmd.args(["-n", "-v", "error", "-i"])
+    cmd.args(["-n", "-v", "error", "-protocol_whitelist", "file", "-i"])
         .arg(src_path)
         .args(["-filter_complex", &filter_complex, "-map", "[vout]", "-map", "0:a?"]);
 
