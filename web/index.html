@@ -800,6 +800,17 @@
       background: #ffffff;
       border-color: rgba(255, 255, 255, 0.35);
     }
+    .iphone-dial-wrap {
+      background: linear-gradient(180deg, #0f172a 0%, #1e293b 100%);
+      border: 1px solid #334155;
+      box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.45);
+    }
+    .overlay-drop-active {
+      outline: 2px dashed #f59e0b !important;
+      outline-offset: -4px;
+      box-shadow: inset 0 0 0 9999px rgba(245, 158, 11, 0.08);
+    }
+
   </style>
 </head>
 <body class="text-slate-900 select-none">
@@ -1152,7 +1163,7 @@
 
   <!-- Photo Detail Inspector Modal -->
   <div id="detailModal" class="hidden fixed inset-0 z-[650] bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-    <div class="bg-white rounded-2xl shadow-2xl max-w-3xl w-full overflow-hidden border border-slate-200 max-h-[90vh] flex flex-col">
+    <div class="bg-white rounded-2xl shadow-2xl max-w-4xl w-full overflow-hidden border border-slate-200 max-h-[90vh] flex flex-col">
       <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3">
         <div class="min-w-0">
           <h2 id="detailFilename" class="text-sm sm:text-base font-bold text-slate-900 truncate"></h2>
@@ -1162,8 +1173,9 @@
           <div class="flex items-center bg-slate-100 p-0.5 rounded-xl flex-wrap">
             <button id="tabDetailView" type="button" class="px-2.5 py-1 text-xs font-semibold rounded-lg bg-white text-slate-900 shadow-xs transition">Xem EXIF</button>
             <button id="tabDetailEdit" type="button" class="px-2.5 py-1 text-xs font-medium rounded-lg text-slate-600 hover:text-slate-900 transition">Sửa bản sao</button>
-            <button id="tabDetailCrop" type="button" class="px-2.5 py-1 text-xs font-medium rounded-lg text-slate-600 hover:text-slate-900 transition">Cắt ảnh</button>
-            <button id="tabDetailMosaic" type="button" class="px-2.5 py-1 text-xs font-medium rounded-lg text-slate-600 hover:text-slate-900 transition">Che mờ Pixel</button>
+            <button id="tabDetailCrop" type="button" class="px-2.5 py-1 text-xs font-medium rounded-lg text-slate-600 hover:text-slate-900 transition">Cắt &amp; Xoay</button>
+            <button id="tabDetailOverlay" type="button" class="px-2.5 py-1 text-xs font-medium rounded-lg text-slate-600 hover:text-slate-900 transition">Chồng ảnh</button>
+            <button id="tabDetailMosaic" type="button" class="px-2.5 py-1 text-xs font-medium rounded-lg text-slate-600 hover:text-slate-900 transition">Che mờ</button>
           </div>
             <button id="btnCloseDetail" type="button" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100">
             <i data-lucide="x" class="w-5 h-5"></i>
@@ -1171,9 +1183,10 @@
         </div>
       </div>
       <div class="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-12 overflow-y-auto md:overflow-hidden">
-        <div class="md:col-span-6 bg-slate-950 flex items-center justify-center p-4 min-h-[240px] md:h-full md:overflow-hidden relative">
+        <div id="detailStageWrap" class="md:col-span-6 bg-slate-950 flex items-center justify-center p-4 min-h-[240px] md:h-full md:overflow-hidden relative">
           <img id="detailImg" src="" alt="" class="max-w-full max-h-[360px] md:max-h-[calc(90vh-110px)] h-auto rounded-lg object-contain" />
           <canvas id="cropCanvas" class="hidden max-w-full max-h-[360px] md:max-h-[calc(90vh-110px)] rounded-lg cursor-crosshair select-none" style="touch-action: none;"></canvas>
+          <canvas id="overlayCanvas" class="hidden max-w-full max-h-[360px] md:max-h-[calc(90vh-110px)] rounded-lg cursor-default select-none" style="touch-action: none;"></canvas>
           <canvas id="mosaicCanvas" class="hidden max-w-full max-h-[360px] md:max-h-[calc(90vh-110px)] rounded-lg cursor-crosshair select-none" style="touch-action: none;"></canvas>
         </div>
         <div class="md:col-span-6 p-5 flex flex-col justify-between gap-4 md:overflow-y-auto md:min-h-0 custom-scroll">
@@ -1277,8 +1290,45 @@
 
           <div id="detailCropPane" class="hidden flex-col gap-3 text-xs">
             <p class="text-[11px] text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2">
-              Kéo khung hoặc 8 điểm neo trực tiếp trên ảnh để <strong>cắt tùy ý</strong>, hoặc chọn nhanh tỉ lệ phổ biến bên dưới. Ảnh gốc luôn được giữ nguyên 100%.
+              Kéo thước chia độ kiểu iPhone để <strong>xoay tinh chỉnh góc</strong> hoặc kéo 8 điểm neo trên ảnh để <strong>cắt khung</strong>. Ảnh gốc luôn được giữ nguyên 100%.
             </p>
+            <div class="rounded-xl border border-slate-200 bg-slate-50/80 p-2.5 space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-slate-700 inline-flex items-center gap-1.5">
+                  <i data-lucide="rotate-cw" class="w-3.5 h-3.5 text-amber-600"></i>
+                  <span>Xoay ảnh &amp; Chia độ (kiểu iPhone)</span>
+                </span>
+                <button id="cropRotateAngleBadge" type="button" title="Bấm để đặt lại góc nghiêng về 0.0°" class="px-2 py-0.5 rounded-full font-mono text-[11px] font-bold bg-slate-900 text-amber-400 hover:bg-slate-800 transition">0.0°</button>
+              </div>
+              <div class="iphone-dial-wrap relative rounded-xl overflow-hidden select-none">
+                <canvas id="cropRotateDialCanvas" class="block w-full h-12 cursor-ew-resize select-none" style="touch-action: none;"></canvas>
+              </div>
+              <div class="flex items-center justify-between text-[10px] text-slate-500 px-0.5">
+                <span>Kéo ngang / cuộn chuột để chỉnh (-45° → +45°)</span>
+                <span>Nháy đúp: về 0°</span>
+              </div>
+              <div class="grid grid-cols-5 gap-1">
+                <button id="btnCropRotLeft90" type="button" title="Xoay trái 90°" class="inline-flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 font-semibold text-[11px] transition">
+                  <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i> -90°
+                </button>
+                <button id="btnCropRotRight90" type="button" title="Xoay phải 90°" class="inline-flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 font-semibold text-[11px] transition">
+                  <i data-lucide="rotate-cw" class="w-3.5 h-3.5"></i> +90°
+                </button>
+                <button id="btnCropFlipH" type="button" title="Lật ngang" class="inline-flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 font-medium text-[11px] transition">
+                  <i data-lucide="flip-horizontal-2" class="w-3.5 h-3.5"></i> Ngang
+                </button>
+                <button id="btnCropFlipV" type="button" title="Lật dọc" class="inline-flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 font-medium text-[11px] transition">
+                  <i data-lucide="flip-vertical-2" class="w-3.5 h-3.5"></i> Dọc
+                </button>
+                <button id="btnCropRotateReset" type="button" title="Đặt lại toàn bộ góc xoay & lật" class="inline-flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 hover:bg-amber-100 text-amber-800 font-semibold text-[11px] transition">
+                  0°
+                </button>
+              </div>
+              <label class="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer pt-0.5">
+                <input id="cropAutoFitRotate" type="checkbox" checked class="w-3.5 h-3.5 accent-amber-600 rounded cursor-pointer" />
+                <span>Tự phóng vừa khung khi xoay (kiểu iPhone — không viền đen)</span>
+              </label>
+            </div>
             <div>
               <span class="block font-semibold text-slate-700 mb-1.5">Chế độ xem trước</span>
               <div id="cropPreviewModeGroup" class="grid grid-cols-3 gap-1 bg-slate-100 p-0.5 rounded-lg">
@@ -1337,9 +1387,112 @@
             </div>
             <div class="flex flex-wrap gap-2 pt-2 border-t border-slate-100">
               <button id="btnSaveCropCopy" type="button" class="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition">
-                <i data-lucide="crop" class="w-4 h-4"></i> Lưu &amp; Tải ảnh cắt
+                <i data-lucide="crop" class="w-4 h-4"></i> Lưu &amp; Tải ảnh
               </button>
               <button id="btnCopyCropImage" type="button" class="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 transition">
+                <i data-lucide="clipboard-copy" class="w-4 h-4"></i> Copy ảnh
+              </button>
+            </div>
+          </div>
+
+          <div id="detailOverlayPane" class="hidden flex-col gap-3 text-xs">
+            <p class="text-[11px] text-amber-950 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+              Nhập thêm 1 hoặc nhiều ảnh (PNG trong suốt, JPG, WebP...) để <strong>xếp chồng lên ảnh đang sửa</strong>. Kéo trực tiếp trên ảnh để di chuyển, kéo 4 góc để phóng to/thu nhỏ, kéo núm tròn phía trên để xoay lớp.
+            </p>
+            <div class="flex flex-wrap items-center gap-2">
+              <input id="overlayFileInput" type="file" accept="image/*" multiple class="hidden" />
+              <button id="btnOverlayAddImage" type="button" class="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs shadow-xs transition">
+                <i data-lucide="image-plus" class="w-4 h-4"></i> Thêm ảnh chồng lên
+              </button>
+              <button id="btnOverlayPullFromCrop" type="button" title="Dùng kết quả vừa xoay/cắt ở tab Cắt & Xoay làm ảnh nền" class="hidden inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold text-[11px] transition">
+                <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Lấy nền Cắt/Xoay
+              </button>
+            </div>
+            <div>
+              <span class="block font-semibold text-slate-700 mb-1.5">Chế độ xem trước</span>
+              <div id="overlayPreviewModeGroup" class="grid grid-cols-2 gap-1 bg-slate-100 p-0.5 rounded-lg">
+                <button data-overlay-preview="edit" type="button" class="overlay-preview-btn px-2 py-1 rounded-md font-semibold bg-white text-slate-900 shadow-xs text-[11px] transition">Chỉnh sửa lớp</button>
+                <button data-overlay-preview="result" type="button" class="overlay-preview-btn px-2 py-1 rounded-md font-medium text-slate-600 hover:text-slate-900 text-[11px] transition">Xem kết quả</button>
+              </div>
+            </div>
+            <div>
+              <div class="flex items-center justify-between mb-1.5">
+                <span class="font-semibold text-slate-700">Danh sách lớp ảnh chồng (<span id="overlayLayerCount">0</span>)</span>
+                <button id="btnOverlayClearAll" type="button" class="hidden text-[11px] font-medium text-rose-600 hover:text-rose-700">Xóa hết lớp</button>
+              </div>
+              <div id="overlayLayerList" class="space-y-1.5 max-h-36 overflow-y-auto custom-scroll rounded-xl border border-slate-200 bg-slate-50/70 p-2">
+                <p class="text-[11px] text-slate-500 text-center py-2">Chưa có ảnh chồng. Bấm "Thêm ảnh chồng lên" hoặc kéo thả / dán ảnh (Ctrl+V) vào khung ảnh.</p>
+              </div>
+            </div>
+            <div id="overlaySelectedControls" class="hidden rounded-xl border border-slate-200 bg-slate-50/80 p-2.5 space-y-2.5">
+              <div class="flex items-center justify-between gap-2">
+                <span id="overlaySelectedName" class="font-semibold text-slate-800 truncate text-[11.5px]">Lớp đang chọn</span>
+                <div class="flex items-center gap-1 shrink-0">
+                  <button id="btnOverlayLayerUp" type="button" title="Đưa lớp lên trên" class="p-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700"><i data-lucide="arrow-up" class="w-3.5 h-3.5"></i></button>
+                  <button id="btnOverlayLayerDown" type="button" title="Đưa lớp xuống dưới" class="p-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700"><i data-lucide="arrow-down" class="w-3.5 h-3.5"></i></button>
+                  <button id="btnOverlayLayerDup" type="button" title="Nhân bản lớp" class="p-1 rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-slate-700"><i data-lucide="copy-plus" class="w-3.5 h-3.5"></i></button>
+                  <button id="btnOverlayLayerDelete" type="button" title="Xóa lớp này" class="p-1 rounded-md border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>
+                </div>
+              </div>
+              <div class="space-y-2">
+                <div>
+                  <div class="flex items-center justify-between mb-0.5">
+                    <label for="overlayOpacitySlider" class="font-semibold text-slate-700 text-[11px]">Độ mờ (Opacity)</label>
+                    <span id="overlayOpacityVal" class="font-mono text-[11px] text-slate-600">100%</span>
+                  </div>
+                  <input id="overlayOpacitySlider" type="range" min="5" max="100" step="1" value="100" class="w-full accent-amber-600 cursor-pointer" />
+                </div>
+                <div>
+                  <div class="flex items-center justify-between mb-0.5">
+                    <label for="overlayScaleSlider" class="font-semibold text-slate-700 text-[11px]">Kích thước (%)</label>
+                    <span id="overlayScaleVal" class="font-mono text-[11px] text-slate-600">45%</span>
+                  </div>
+                  <input id="overlayScaleSlider" type="range" min="5" max="200" step="1" value="45" class="w-full accent-amber-600 cursor-pointer" />
+                </div>
+                <div>
+                  <div class="flex items-center justify-between mb-0.5">
+                    <label for="overlayRotationSlider" class="font-semibold text-slate-700 text-[11px]">Xoay lớp</label>
+                    <button id="overlayRotationVal" type="button" title="Bấm để về 0°" class="font-mono text-[11px] text-amber-700 hover:underline">0°</button>
+                  </div>
+                  <input id="overlayRotationSlider" type="range" min="-180" max="180" step="1" value="0" class="w-full accent-amber-600 cursor-pointer" />
+                </div>
+                <div class="flex items-center justify-between gap-2">
+                  <label for="overlayBlendSelect" class="font-semibold text-slate-700 text-[11px] shrink-0">Hòa trộn</label>
+                  <select id="overlayBlendSelect" class="flex-1 px-2 py-1 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-800 focus:outline-none focus:border-amber-500">
+                    <option value="source-over">Bình thường (Normal)</option>
+                    <option value="multiply">Nhân tối (Multiply)</option>
+                    <option value="screen">Lọc sáng (Screen)</option>
+                    <option value="overlay">Tương phản (Overlay)</option>
+                    <option value="darken">Tối hơn (Darken)</option>
+                    <option value="lighten">Sáng hơn (Lighten)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="grid grid-cols-3 gap-1.5 pt-1">
+                <button id="btnOverlayFlipH" type="button" class="inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium text-[11px] transition">
+                  <i data-lucide="flip-horizontal-2" class="w-3 h-3"></i> Lật ngang
+                </button>
+                <button id="btnOverlayCenter" type="button" class="inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium text-[11px] transition">
+                  <i data-lucide="crosshair" class="w-3 h-3"></i> Căn giữa
+                </button>
+                <button id="btnOverlayFitCover" type="button" class="inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-medium text-[11px] transition">
+                  <i data-lucide="maximize-2" class="w-3 h-3"></i> Vừa khung
+                </button>
+              </div>
+            </div>
+            <label class="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
+              <input id="overlayKeepExif" type="checkbox" class="w-3.5 h-3.5 accent-emerald-600 rounded cursor-pointer" />
+              <span>Giữ nguyên metadata EXIF/GPS trên ảnh ghép</span>
+            </label>
+            <div>
+              <label for="overlayOutputName" class="block font-semibold text-slate-700 mb-1">Đặt tên ảnh xuất ra</label>
+              <input id="overlayOutputName" type="text" placeholder="VD: anh_chong_lop" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white focus:outline-none focus:border-emerald-500 font-mono text-[11px]" />
+            </div>
+            <div class="flex flex-wrap gap-2 pt-2 border-t border-slate-100">
+              <button id="btnSaveOverlayCopy" type="button" class="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition">
+                <i data-lucide="layers" class="w-4 h-4"></i> Lưu &amp; Tải ảnh ghép
+              </button>
+              <button id="btnCopyOverlayImage" type="button" class="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 transition">
                 <i data-lucide="clipboard-copy" class="w-4 h-4"></i> Copy ảnh
               </button>
             </div>
@@ -3274,10 +3427,12 @@
       document.getElementById('detailCustomFilename').value = stem;
       document.getElementById('editOutputName').value = `${stem}_exif`;
       document.getElementById('cropOutputName').value = `${stem}_crop`;
+      document.getElementById('overlayOutputName').value = `${stem}_overlay`;
       document.getElementById('mosaicOutputName').value = `${stem}_mosaic`;
       updateDetailFormatStripNotice(p);
       renderDetailRiskChecklist(p);
       resetCropState();
+      resetOverlayState();
       resetMosaicState();
       setDetailMode('view');
 
@@ -3289,13 +3444,16 @@
       const viewPane = document.getElementById('detailViewPane');
       const editPane = document.getElementById('detailEditPane');
       const cropPane = document.getElementById('detailCropPane');
+      const overlayPane = document.getElementById('detailOverlayPane');
       const mosaicPane = document.getElementById('detailMosaicPane');
       const tabV = document.getElementById('tabDetailView');
       const tabE = document.getElementById('tabDetailEdit');
       const tabC = document.getElementById('tabDetailCrop');
+      const tabO = document.getElementById('tabDetailOverlay');
       const tabM = document.getElementById('tabDetailMosaic');
       const detailImg = document.getElementById('detailImg');
       const cropCanvas = document.getElementById('cropCanvas');
+      const overlayCanvas = document.getElementById('overlayCanvas');
       const mosaicCanvas = document.getElementById('mosaicCanvas');
 
       const inactiveTab = 'px-2.5 py-1 text-xs font-medium rounded-lg text-slate-600 hover:text-slate-900 transition';
@@ -3304,14 +3462,18 @@
       editPane.classList.remove('flex');
       cropPane.classList.add('hidden');
       cropPane.classList.remove('flex');
+      overlayPane.classList.add('hidden');
+      overlayPane.classList.remove('flex');
       mosaicPane.classList.add('hidden');
       mosaicPane.classList.remove('flex');
       tabV.className = inactiveTab;
       tabE.className = inactiveTab;
       tabC.className = inactiveTab;
+      tabO.className = inactiveTab;
       tabM.className = inactiveTab;
       detailImg.classList.add('hidden');
       cropCanvas.classList.add('hidden');
+      overlayCanvas.classList.add('hidden');
       mosaicCanvas.classList.add('hidden');
 
       if (mode === 'edit') {
@@ -3325,6 +3487,13 @@
         tabC.className = 'px-2.5 py-1 text-xs font-semibold rounded-lg bg-white text-emerald-700 shadow-xs transition';
         cropCanvas.classList.remove('hidden');
         initCropCanvasForActivePhoto();
+        requestAnimationFrame(() => drawRotateDial());
+      } else if (mode === 'overlay') {
+        overlayPane.classList.remove('hidden');
+        overlayPane.classList.add('flex');
+        tabO.className = 'px-2.5 py-1 text-xs font-semibold rounded-lg bg-white text-amber-700 shadow-xs transition';
+        overlayCanvas.classList.remove('hidden');
+        initOverlayCanvasForActivePhoto();
       } else if (mode === 'mosaic') {
         mosaicPane.classList.remove('hidden');
         mosaicPane.classList.add('flex');
@@ -3749,8 +3918,10 @@
       document.getElementById('tabDetailView').addEventListener('click', () => setDetailMode('view'));
       document.getElementById('tabDetailEdit').addEventListener('click', () => setDetailMode('edit'));
       document.getElementById('tabDetailCrop').addEventListener('click', () => setDetailMode('crop'));
+      document.getElementById('tabDetailOverlay').addEventListener('click', () => setDetailMode('overlay'));
       document.getElementById('tabDetailMosaic').addEventListener('click', () => setDetailMode('mosaic'));
       bindCropEvents();
+      bindOverlayEvents();
       bindMosaicEvents();
       document.getElementById('btnPickOnMap').addEventListener('click', () => setMapPickMode(true));
       document.getElementById('btnCancelMapPick').addEventListener('click', () => {
@@ -6115,6 +6286,7 @@
     };
 
     const cropState = {
+      rawSourceCanvas: null,
       sourceCanvas: null,
       loadedPhotoId: null,
       ratioKey: 'free',
@@ -6123,7 +6295,16 @@
       dragMode: null, // 'move' | 'draw' | 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'w' | 'e'
       dragStart: null,
       startRect: null,
-      previewMode: 'edit' // 'edit' | 'result' | 'original'
+      previewMode: 'edit', // 'edit' | 'result' | 'original'
+      rotate90: 0,         // 0 | 90 | 180 | 270
+      fineAngle: 0,        // -45.0 .. +45.0 degrees
+      flipH: false,
+      flipV: false,
+      autoFitRotate: true,
+      isScrubbingAngle: false,
+      dialDragActive: false,
+      dialDragStartX: 0,
+      dialDragStartAngle: 0
     };
 
     function updateCropPreviewButtons() {
@@ -6144,7 +6325,218 @@
       renderCropCanvas();
     }
 
+    function hasActiveCropTransform() {
+      return (
+        cropState.rotate90 !== 0 ||
+        Math.abs(cropState.fineAngle) >= 0.05 ||
+        cropState.flipH ||
+        cropState.flipV
+      );
+    }
+
+    function buildTransformedCanvas(baseCanvas, rotate90, fineAngle, flipH, flipV, autoFit) {
+      if (!baseCanvas) return null;
+      const bw = baseCanvas.width;
+      const bh = baseCanvas.height;
+      const norm90 = ((rotate90 % 360) + 360) % 360;
+      const isSwapped = norm90 === 90 || norm90 === 270;
+      const rotW = isSwapped ? bh : bw;
+      const rotH = isSwapped ? bw : bh;
+
+      const rad = (fineAngle || 0) * Math.PI / 180;
+      const absRad = Math.abs(rad);
+      const c = Math.cos(absRad);
+      const s = Math.sin(absRad);
+
+      let outW = rotW;
+      let outH = rotH;
+      let scale = 1;
+
+      if (absRad > 1e-5) {
+        if (autoFit) {
+          // Exact inscribed scale factor (iPhone Photos style — zero black corner triangles)
+          scale = c + s * Math.max(rotW / rotH, rotH / rotW);
+        } else {
+          outW = Math.max(1, Math.ceil(rotW * c + rotH * s));
+          outH = Math.max(1, Math.ceil(rotW * s + rotH * c));
+        }
+      }
+
+      const out = document.createElement('canvas');
+      out.width = outW;
+      out.height = outH;
+      const ctx = out.getContext('2d');
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.save();
+      ctx.translate(outW / 2, outH / 2);
+      if (absRad > 1e-5) ctx.rotate(rad);
+      ctx.scale((flipH ? -1 : 1) * scale, (flipV ? -1 : 1) * scale);
+      if (norm90 !== 0) ctx.rotate(norm90 * Math.PI / 180);
+      ctx.drawImage(baseCanvas, -bw / 2, -bh / 2);
+      ctx.restore();
+      return out;
+    }
+
+    function updateCropRotateUI() {
+      const badge = document.getElementById('cropRotateAngleBadge');
+      if (badge) {
+        const totalFine = cropState.fineAngle;
+        const sign = totalFine > 0.05 ? '+' : '';
+        const rot90Tag = cropState.rotate90 ? ` (${cropState.rotate90}°)` : '';
+        badge.textContent = `${sign}${totalFine.toFixed(1)}°${rot90Tag}`;
+        const active = hasActiveCropTransform();
+        badge.className = active
+          ? 'px-2 py-0.5 rounded-full font-mono text-[11px] font-bold bg-amber-500 text-slate-950 hover:bg-amber-400 transition'
+          : 'px-2 py-0.5 rounded-full font-mono text-[11px] font-bold bg-slate-900 text-amber-400 hover:bg-slate-800 transition';
+      }
+      const flipHBtn = document.getElementById('btnCropFlipH');
+      if (flipHBtn) {
+        flipHBtn.className = cropState.flipH
+          ? 'inline-flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-lg bg-amber-500 border border-amber-500 text-slate-950 font-semibold text-[11px] transition'
+          : 'inline-flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 font-medium text-[11px] transition';
+      }
+      const flipVBtn = document.getElementById('btnCropFlipV');
+      if (flipVBtn) {
+        flipVBtn.className = cropState.flipV
+          ? 'inline-flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-lg bg-amber-500 border border-amber-500 text-slate-950 font-semibold text-[11px] transition'
+          : 'inline-flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 font-medium text-[11px] transition';
+      }
+      const autoFitChk = document.getElementById('cropAutoFitRotate');
+      if (autoFitChk) autoFitChk.checked = !!cropState.autoFitRotate;
+      drawRotateDial();
+    }
+
+    function drawRotateDial() {
+      const dial = document.getElementById('cropRotateDialCanvas');
+      if (!dial) return;
+      const rect = dial.getBoundingClientRect();
+      const cssW = Math.max(200, Math.round(rect.width || 320));
+      const cssH = Math.max(44, Math.round(rect.height || 48));
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (dial.width !== Math.round(cssW * dpr) || dial.height !== Math.round(cssH * dpr)) {
+        dial.width = Math.round(cssW * dpr);
+        dial.height = Math.round(cssH * dpr);
+      }
+      const ctx = dial.getContext('2d');
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, cssW, cssH);
+
+      const cx = cssW / 2;
+      const pxPerDeg = 7.5;
+      const angle = cropState.fineAngle || 0;
+
+      // Draw ticks from -45° to +45°
+      for (let deg = -45; deg <= 45; deg += 1) {
+        const x = cx + (deg - angle) * pxPerDeg;
+        if (x < -12 || x > cssW + 12) continue;
+        const distFade = Math.max(0.15, 1 - Math.abs(x - cx) / (cssW * 0.52));
+        const isZero = deg === 0;
+        const isMajor = deg % 5 === 0;
+        const isLabel = deg % 15 === 0;
+
+        const tickH = isZero ? 17 : isMajor ? 13 : 7;
+        const yBottom = cssH - 6;
+        const yTop = yBottom - tickH;
+
+        ctx.beginPath();
+        ctx.moveTo(x, yTop);
+        ctx.lineTo(x, yBottom);
+        if (isZero) {
+          ctx.strokeStyle = `rgba(245, 158, 11, ${Math.min(1, distFade + 0.25)})`;
+          ctx.lineWidth = 2;
+        } else if (isMajor) {
+          ctx.strokeStyle = `rgba(226, 232, 240, ${distFade * 0.9})`;
+          ctx.lineWidth = 1.4;
+        } else {
+          ctx.strokeStyle = `rgba(148, 163, 184, ${distFade * 0.58})`;
+          ctx.lineWidth = 1;
+        }
+        ctx.stroke();
+
+        if (isLabel) {
+          ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.textAlign = 'center';
+          ctx.fillStyle = isZero
+            ? `rgba(251, 191, 36, ${Math.min(1, distFade + 0.2)})`
+            : `rgba(203, 213, 225, ${distFade * 0.85})`;
+          const txt = deg > 0 ? `+${deg}°` : `${deg}°`;
+          ctx.fillText(txt, x, 13);
+        }
+      }
+
+      // Edge vignette fade
+      const leftGrad = ctx.createLinearGradient(0, 0, 34, 0);
+      leftGrad.addColorStop(0, 'rgba(15, 23, 42, 0.95)');
+      leftGrad.addColorStop(1, 'rgba(15, 23, 42, 0)');
+      ctx.fillStyle = leftGrad;
+      ctx.fillRect(0, 0, 34, cssH);
+
+      const rightGrad = ctx.createLinearGradient(cssW - 34, 0, cssW, 0);
+      rightGrad.addColorStop(0, 'rgba(15, 23, 42, 0)');
+      rightGrad.addColorStop(1, 'rgba(15, 23, 42, 0.95)');
+      ctx.fillStyle = rightGrad;
+      ctx.fillRect(cssW - 34, 0, 34, cssH);
+
+      // Fixed center indicator needle (iPhone amber marker)
+      const isNonZero = Math.abs(angle) >= 0.05;
+      const needleColor = isNonZero ? '#f59e0b' : '#10b981';
+      ctx.fillStyle = needleColor;
+      ctx.beginPath();
+      ctx.moveTo(cx, 18);
+      ctx.lineTo(cx - 4.5, 11);
+      ctx.lineTo(cx + 4.5, 11);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = needleColor;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(cx, 17);
+      ctx.lineTo(cx, cssH - 3);
+      ctx.stroke();
+
+      ctx.restore();
+    }
+
+    function rebuildTransformedCropSource(resetRectToFull = false) {
+      const raw = cropState.rawSourceCanvas;
+      if (!raw) return;
+      const prevW = cropState.sourceCanvas ? cropState.sourceCanvas.width : raw.width;
+      const prevH = cropState.sourceCanvas ? cropState.sourceCanvas.height : raw.height;
+      const transformed = buildTransformedCanvas(
+        raw,
+        cropState.rotate90,
+        cropState.fineAngle,
+        cropState.flipH,
+        cropState.flipV,
+        cropState.autoFitRotate
+      );
+      cropState.sourceCanvas = transformed;
+      const newW = transformed.width;
+      const newH = transformed.height;
+
+      if (resetRectToFull || prevW !== newW || prevH !== newH || cropState.rect.w <= 0 || cropState.rect.h <= 0) {
+        if (cropState.ratio) {
+          cropState.rect = computeCenteredRectForRatio(newW, newH, cropState.ratio);
+        } else {
+          cropState.rect = { x: 0, y: 0, w: newW, h: newH };
+        }
+      } else {
+        cropState.rect.x = Math.max(0, Math.min(newW - 1, cropState.rect.x));
+        cropState.rect.y = Math.max(0, Math.min(newH - 1, cropState.rect.y));
+        cropState.rect.w = Math.max(1, Math.min(newW - cropState.rect.x, cropState.rect.w));
+        cropState.rect.h = Math.max(1, Math.min(newH - cropState.rect.y, cropState.rect.h));
+      }
+
+      updateCropRotateUI();
+      renderCropCanvas();
+      updateCropDimensionUI();
+    }
+
     function resetCropState() {
+      cropState.rawSourceCanvas = null;
       cropState.sourceCanvas = null;
       cropState.loadedPhotoId = null;
       cropState.ratioKey = 'free';
@@ -6153,9 +6545,17 @@
       cropState.dragMode = null;
       cropState.dragStart = null;
       cropState.previewMode = 'edit';
+      cropState.rotate90 = 0;
+      cropState.fineAngle = 0;
+      cropState.flipH = false;
+      cropState.flipV = false;
+      cropState.autoFitRotate = true;
+      cropState.isScrubbingAngle = false;
+      cropState.dialDragActive = false;
       updateCropPreviewButtons();
       cropState.startRect = null;
       updateCropRatioButtons();
+      updateCropRotateUI();
     }
 
     function updateCropRatioButtons() {
@@ -6243,13 +6643,21 @@
       canvas.width = w;
       canvas.height = h;
 
+      cropState.rawSourceCanvas = srcCanvas;
       cropState.sourceCanvas = srcCanvas;
       cropState.loadedPhotoId = p.id;
       cropState.ratioKey = 'free';
       cropState.ratio = null;
+      cropState.rotate90 = 0;
+      cropState.fineAngle = 0;
+      cropState.flipH = false;
+      cropState.flipV = false;
+      cropState.autoFitRotate = true;
+      cropState.isScrubbingAngle = false;
       cropState.rect = { x: 0, y: 0, w, h };
       cropState.dragMode = null;
       updateCropRatioButtons();
+      updateCropRotateUI();
       renderCropCanvas();
       updateCropDimensionUI();
     }
@@ -6341,16 +6749,27 @@
     // Bảo lưu & phối hợp chỉnh sửa giữa 2 tab "Cắt ảnh" và "Che mờ Pixel" trong cùng phiên ảnh
     function getCropDisplaySourceCanvas() {
       const src = cropState.sourceCanvas;
+      const raw = cropState.rawSourceCanvas;
       if (!src) return null;
       if (
+        raw &&
         mosaicState.loadedPhotoId &&
         mosaicState.loadedPhotoId === cropState.loadedPhotoId &&
         mosaicState.committedCanvas &&
         mosaicState.ops.length > 0 &&
-        mosaicState.committedCanvas.width === src.width &&
-        mosaicState.committedCanvas.height === src.height
+        mosaicState.committedCanvas.width === raw.width &&
+        mosaicState.committedCanvas.height === raw.height
       ) {
-        return mosaicState.committedCanvas;
+        return hasActiveCropTransform()
+          ? buildTransformedCanvas(
+              mosaicState.committedCanvas,
+              cropState.rotate90,
+              cropState.fineAngle,
+              cropState.flipH,
+              cropState.flipV,
+              cropState.autoFitRotate
+            )
+          : mosaicState.committedCanvas;
       }
       return src;
     }
@@ -6381,7 +6800,19 @@
       const canvas = document.getElementById('cropCanvas');
       const rawSrc = cropState.sourceCanvas;
       if (!canvas || !rawSrc) return;
-      const src = cropState.previewMode === 'original' ? rawSrc : getCropDisplaySourceCanvas();
+      if (cropState.previewMode === 'original' && cropState.rawSourceCanvas) {
+        const origCanvas = cropState.rawSourceCanvas;
+        if (canvas.width !== origCanvas.width || canvas.height !== origCanvas.height) {
+          canvas.width = origCanvas.width;
+          canvas.height = origCanvas.height;
+        }
+        const octx = canvas.getContext('2d');
+        octx.clearRect(0, 0, origCanvas.width, origCanvas.height);
+        octx.drawImage(origCanvas, 0, 0);
+        canvas.style.cursor = 'default';
+        return;
+      }
+      const src = getCropDisplaySourceCanvas();
       const ctx = canvas.getContext('2d');
       const imgW = rawSrc.width;
       const imgH = rawSrc.height;
@@ -6423,20 +6854,32 @@
       ctx.rect(x, y, w, h);
       ctx.fill('evenodd');
 
-      // Rule-of-thirds grid inside crop area
+      // Grid inside crop area (9x9 fine alignment grid while scrubbing rotation like iPhone Photos, else 3x3)
       const unit = Math.max(1, Math.max(imgW, imgH) / 420);
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)';
-      ctx.lineWidth = Math.max(1, unit * 0.9);
+      const gridDivs = cropState.isScrubbingAngle ? 9 : 3;
+      ctx.strokeStyle = cropState.isScrubbingAngle ? 'rgba(255, 255, 255, 0.28)' : 'rgba(255, 255, 255, 0.36)';
+      ctx.lineWidth = Math.max(1, unit * (cropState.isScrubbingAngle ? 0.75 : 0.9));
       ctx.beginPath();
-      ctx.moveTo(x + w / 3, y);
-      ctx.lineTo(x + w / 3, y + h);
-      ctx.moveTo(x + (2 * w) / 3, y);
-      ctx.lineTo(x + (2 * w) / 3, y + h);
-      ctx.moveTo(x, y + h / 3);
-      ctx.lineTo(x + w, y + h / 3);
-      ctx.moveTo(x, y + (2 * h) / 3);
-      ctx.lineTo(x + w, y + (2 * h) / 3);
+      for (let i = 1; i < gridDivs; i++) {
+        const gx = x + (w * i) / gridDivs;
+        const gy = y + (h * i) / gridDivs;
+        ctx.moveTo(gx, y);
+        ctx.lineTo(gx, y + h);
+        ctx.moveTo(x, gy);
+        ctx.lineTo(x + w, gy);
+      }
       ctx.stroke();
+      if (cropState.isScrubbingAngle) {
+        // Highlight center horizon crosshair in amber
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.72)';
+        ctx.lineWidth = Math.max(1.2, unit * 1.15);
+        ctx.beginPath();
+        ctx.moveTo(x, y + h / 2);
+        ctx.lineTo(x + w, y + h / 2);
+        ctx.moveTo(x + w / 2, y);
+        ctx.lineTo(x + w / 2, y + h);
+        ctx.stroke();
+      }
 
       // Main crop frame
       ctx.strokeStyle = '#10b981';
@@ -6660,14 +7103,144 @@
       const btnReset = document.getElementById('btnCropReset');
       if (btnReset) {
         btnReset.addEventListener('click', () => {
-          const src = cropState.sourceCanvas;
-          if (!src) return;
+          if (!cropState.rawSourceCanvas) return;
           cropState.ratioKey = 'free';
           cropState.ratio = null;
-          cropState.rect = { x: 0, y: 0, w: src.width, h: src.height };
+          cropState.rotate90 = 0;
+          cropState.fineAngle = 0;
+          cropState.flipH = false;
+          cropState.flipV = false;
           updateCropRatioButtons();
+          rebuildTransformedCropSource(true);
+        });
+      }
+
+      // iPhone-style Rotation Dial & Quick Transform Controls
+      const setFineAngle = (rawAngle, isScrubbing) => {
+        if (!cropState.rawSourceCanvas) return;
+        let a = Math.max(-45, Math.min(45, Math.round(rawAngle * 10) / 10));
+        if (Math.abs(a) < 0.55) a = 0;
+        cropState.fineAngle = a;
+        cropState.isScrubbingAngle = !!isScrubbing;
+        if (cropState.previewMode !== 'edit') setCropPreviewMode('edit');
+        rebuildTransformedCropSource(false);
+      };
+
+      const dialCanvas = document.getElementById('cropRotateDialCanvas');
+      if (dialCanvas) {
+        dialCanvas.addEventListener('pointerdown', (e) => {
+          if (!cropState.rawSourceCanvas) return;
+          e.preventDefault();
+          dialCanvas.setPointerCapture(e.pointerId);
+          cropState.dialDragActive = true;
+          cropState.dialDragStartX = e.clientX;
+          cropState.dialDragStartAngle = cropState.fineAngle || 0;
+          cropState.isScrubbingAngle = true;
           renderCropCanvas();
-          updateCropDimensionUI();
+        });
+        dialCanvas.addEventListener('pointermove', (e) => {
+          if (!cropState.dialDragActive) return;
+          const dx = e.clientX - cropState.dialDragStartX;
+          const nextAngle = cropState.dialDragStartAngle - dx / 7.5;
+          setFineAngle(nextAngle, true);
+        });
+        const endDialDrag = () => {
+          if (!cropState.dialDragActive) return;
+          cropState.dialDragActive = false;
+          cropState.isScrubbingAngle = false;
+          renderCropCanvas();
+        };
+        dialCanvas.addEventListener('pointerup', endDialDrag);
+        dialCanvas.addEventListener('pointercancel', endDialDrag);
+        dialCanvas.addEventListener('dblclick', () => {
+          if (!cropState.rawSourceCanvas) return;
+          cropState.fineAngle = 0;
+          cropState.isScrubbingAngle = false;
+          rebuildTransformedCropSource(false);
+        });
+        let wheelScrubTimer = null;
+        dialCanvas.addEventListener('wheel', (e) => {
+          if (!cropState.rawSourceCanvas) return;
+          e.preventDefault();
+          const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+          const step = delta > 0 ? 0.5 : -0.5;
+          let next = Math.max(-45, Math.min(45, Math.round(((cropState.fineAngle || 0) + step) * 10) / 10));
+          if (Math.abs(next) < 0.25) next = 0;
+          cropState.fineAngle = next;
+          cropState.isScrubbingAngle = true;
+          if (cropState.previewMode !== 'edit') setCropPreviewMode('edit');
+          rebuildTransformedCropSource(false);
+          clearTimeout(wheelScrubTimer);
+          wheelScrubTimer = setTimeout(() => {
+            cropState.isScrubbingAngle = false;
+            renderCropCanvas();
+          }, 320);
+        }, { passive: false });
+      }
+
+      const angleBadge = document.getElementById('cropRotateAngleBadge');
+      if (angleBadge) {
+        angleBadge.addEventListener('click', () => {
+          if (!cropState.rawSourceCanvas) return;
+          cropState.fineAngle = 0;
+          cropState.isScrubbingAngle = false;
+          rebuildTransformedCropSource(false);
+        });
+      }
+
+      const btnRotL = document.getElementById('btnCropRotLeft90');
+      if (btnRotL) {
+        btnRotL.addEventListener('click', () => {
+          if (!cropState.rawSourceCanvas) return;
+          cropState.rotate90 = (cropState.rotate90 + 270) % 360;
+          if (cropState.previewMode !== 'edit') setCropPreviewMode('edit');
+          rebuildTransformedCropSource(true);
+        });
+      }
+      const btnRotR = document.getElementById('btnCropRotRight90');
+      if (btnRotR) {
+        btnRotR.addEventListener('click', () => {
+          if (!cropState.rawSourceCanvas) return;
+          cropState.rotate90 = (cropState.rotate90 + 90) % 360;
+          if (cropState.previewMode !== 'edit') setCropPreviewMode('edit');
+          rebuildTransformedCropSource(true);
+        });
+      }
+      const btnFlipH = document.getElementById('btnCropFlipH');
+      if (btnFlipH) {
+        btnFlipH.addEventListener('click', () => {
+          if (!cropState.rawSourceCanvas) return;
+          cropState.flipH = !cropState.flipH;
+          if (cropState.previewMode !== 'edit') setCropPreviewMode('edit');
+          rebuildTransformedCropSource(false);
+        });
+      }
+      const btnFlipV = document.getElementById('btnCropFlipV');
+      if (btnFlipV) {
+        btnFlipV.addEventListener('click', () => {
+          if (!cropState.rawSourceCanvas) return;
+          cropState.flipV = !cropState.flipV;
+          if (cropState.previewMode !== 'edit') setCropPreviewMode('edit');
+          rebuildTransformedCropSource(false);
+        });
+      }
+      const btnRotReset = document.getElementById('btnCropRotateReset');
+      if (btnRotReset) {
+        btnRotReset.addEventListener('click', () => {
+          if (!cropState.rawSourceCanvas) return;
+          cropState.rotate90 = 0;
+          cropState.fineAngle = 0;
+          cropState.flipH = false;
+          cropState.flipV = false;
+          cropState.isScrubbingAngle = false;
+          rebuildTransformedCropSource(true);
+        });
+      }
+      const autoFitChk = document.getElementById('cropAutoFitRotate');
+      if (autoFitChk) {
+        autoFitChk.addEventListener('change', () => {
+          cropState.autoFitRotate = !!autoFitChk.checked;
+          if (cropState.rawSourceCanvas) rebuildTransformedCropSource(false);
         });
       }
 
@@ -6798,6 +7371,895 @@
 
       document.getElementById('btnSaveCropCopy').addEventListener('click', handleSaveCropCopy);
       document.getElementById('btnCopyCropImage').addEventListener('click', handleCopyCropImage);
+    }
+
+    // ==================== OVERLAY / COMPOSITE LAYERS (CHỒNG ẢNH) ====================
+    const overlayState = {
+      loadedPhotoId: null,
+      baseCanvas: null,
+      layers: [], // { id, name, img, thumbUrl, x, y, w, h, naturalW, naturalH, rotation, opacity, blendMode, flipH, visible }
+      selectedId: null,
+      previewMode: 'edit', // 'edit' | 'result'
+      dragState: null // { mode, layerId, startPt, startLayer, startAngle }
+    };
+
+    function resetOverlayState() {
+      overlayState.loadedPhotoId = null;
+      overlayState.baseCanvas = null;
+      overlayState.layers = [];
+      overlayState.selectedId = null;
+      overlayState.previewMode = 'edit';
+      overlayState.dragState = null;
+      updateOverlayPreviewButtons();
+      renderOverlayLayerList();
+      updateOverlayInspectorUI();
+    }
+
+    function updateOverlayPreviewButtons() {
+      const group = document.getElementById('overlayPreviewModeGroup');
+      if (!group) return;
+      group.querySelectorAll('.overlay-preview-btn').forEach((btn) => {
+        const active = btn.dataset.overlayPreview === overlayState.previewMode;
+        btn.className = active
+          ? 'overlay-preview-btn px-2 py-1 rounded-md font-semibold bg-white text-slate-900 shadow-xs text-[11px] transition'
+          : 'overlay-preview-btn px-2 py-1 rounded-md font-medium text-slate-600 hover:text-slate-900 text-[11px] transition';
+      });
+    }
+
+    function setOverlayPreviewMode(mode) {
+      overlayState.previewMode = mode === 'result' ? 'result' : 'edit';
+      overlayState.dragState = null;
+      updateOverlayPreviewButtons();
+      renderOverlayCanvas();
+    }
+
+    function updateOverlayPullButton() {
+      const btn = document.getElementById('btnOverlayPullFromCrop');
+      if (!btn) return;
+      const hasCropEdit = !!(
+        cropState.loadedPhotoId &&
+        cropState.loadedPhotoId === state.activeId &&
+        cropState.sourceCanvas &&
+        (hasActiveCropTransform() ||
+          Math.round(cropState.rect.w) < cropState.sourceCanvas.width ||
+          Math.round(cropState.rect.h) < cropState.sourceCanvas.height)
+      );
+      btn.classList.toggle('hidden', !hasCropEdit);
+    }
+
+    async function initOverlayCanvasForActivePhoto() {
+      const p = state.photos.find((item) => item.id === state.activeId);
+      if (!p) return;
+      updateOverlayPullButton();
+      if (overlayState.loadedPhotoId === p.id && overlayState.baseCanvas) {
+        renderOverlayCanvas();
+        renderOverlayLayerList();
+        updateOverlayInspectorUI();
+        return;
+      }
+
+      const img = new Image();
+      try {
+        await new Promise((resolve, reject) => {
+          img.onload = resolve;
+          img.onerror = reject;
+          img.src = p.thumbUrl;
+        });
+      } catch (_e) {
+        showToast('Không thể nạp ảnh vào công cụ chồng ảnh.');
+        return;
+      }
+
+      const w = img.naturalWidth || img.width || 800;
+      const h = img.naturalHeight || img.height || 600;
+      const base = document.createElement('canvas');
+      base.width = w;
+      base.height = h;
+      base.getContext('2d').drawImage(img, 0, 0, w, h);
+
+      overlayState.baseCanvas = base;
+      overlayState.loadedPhotoId = p.id;
+      overlayState.layers = [];
+      overlayState.selectedId = null;
+      overlayState.previewMode = 'edit';
+      overlayState.dragState = null;
+
+      const canvas = document.getElementById('overlayCanvas');
+      canvas.width = w;
+      canvas.height = h;
+      updateOverlayPreviewButtons();
+      renderOverlayCanvas();
+      renderOverlayLayerList();
+      updateOverlayInspectorUI();
+    }
+
+    function pullCropResultIntoOverlayBase() {
+      if (!cropState.sourceCanvas || cropState.loadedPhotoId !== state.activeId) return;
+      const src = getCropDisplaySourceCanvas() || cropState.sourceCanvas;
+      const sx = Math.max(0, Math.round(cropState.rect.x));
+      const sy = Math.max(0, Math.round(cropState.rect.y));
+      const sw = Math.max(1, Math.min(src.width - sx, Math.round(cropState.rect.w)));
+      const sh = Math.max(1, Math.min(src.height - sy, Math.round(cropState.rect.h)));
+      const nextBase = document.createElement('canvas');
+      nextBase.width = sw;
+      nextBase.height = sh;
+      nextBase.getContext('2d').drawImage(src, sx, sy, sw, sh, 0, 0, sw, sh);
+      overlayState.baseCanvas = nextBase;
+      const canvas = document.getElementById('overlayCanvas');
+      canvas.width = sw;
+      canvas.height = sh;
+      // Keep existing layers inside new bounds
+      overlayState.layers.forEach((layer) => {
+        layer.x = Math.max(0, Math.min(sw, layer.x));
+        layer.y = Math.max(0, Math.min(sh, layer.y));
+      });
+      renderOverlayCanvas();
+      showToast(`Đã cập nhật ảnh nền từ tab Cắt & Xoay (${sw}×${sh} px).`);
+    }
+
+    async function addOverlayFiles(fileList) {
+      if (!overlayState.baseCanvas) {
+        await initOverlayCanvasForActivePhoto();
+      }
+      const base = overlayState.baseCanvas;
+      if (!base || !fileList || fileList.length === 0) return;
+
+      let added = 0;
+      for (const file of Array.from(fileList)) {
+        if (!file.type || !file.type.startsWith('image/')) continue;
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = reject;
+          reader.readAsDataURL(file);
+        }).catch(() => null);
+        if (!dataUrl) continue;
+
+        const img = new Image();
+        const loaded = await new Promise((resolve) => {
+          img.onload = () => resolve(true);
+          img.onerror = () => resolve(false);
+          img.src = dataUrl;
+        });
+        if (!loaded) continue;
+
+        const nw = img.naturalWidth || img.width || 200;
+        const nh = img.naturalHeight || img.height || 200;
+        const targetMax = Math.min(base.width, base.height) * 0.45;
+        const fitScale = Math.min(targetMax / nw, targetMax / nh, 1.5);
+        const w = Math.max(32, nw * fitScale);
+        const h = Math.max(32, nh * fitScale);
+
+        // Slight cascade offset if stacking multiple images
+        const offsetStep = (overlayState.layers.length % 6) * Math.max(12, Math.min(base.width, base.height) * 0.025);
+        const layer = {
+          id: `ovl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: file.name || `Ảnh chồng ${overlayState.layers.length + 1}`,
+          img,
+          thumbUrl: dataUrl,
+          x: base.width / 2 + offsetStep,
+          y: base.height / 2 + offsetStep,
+          w,
+          h,
+          naturalW: nw,
+          naturalH: nh,
+          rotation: 0,
+          opacity: 1,
+          blendMode: 'source-over',
+          flipH: false,
+          visible: true
+        };
+        overlayState.layers.push(layer);
+        overlayState.selectedId = layer.id;
+        added += 1;
+      }
+
+      if (added > 0) {
+        if (overlayState.previewMode !== 'edit') setOverlayPreviewMode('edit');
+        renderOverlayLayerList();
+        updateOverlayInspectorUI();
+        renderOverlayCanvas();
+        showToast(`Đã thêm ${added} ảnh chồng lên khung chỉnh sửa.`);
+      }
+    }
+
+    function getSelectedOverlayLayer() {
+      return overlayState.layers.find((l) => l.id === overlayState.selectedId) || null;
+    }
+
+    function renderOverlayLayerList() {
+      const list = document.getElementById('overlayLayerList');
+      const countEl = document.getElementById('overlayLayerCount');
+      const clearBtn = document.getElementById('btnOverlayClearAll');
+      if (!list) return;
+      const layers = overlayState.layers;
+      if (countEl) countEl.textContent = String(layers.length);
+      if (clearBtn) clearBtn.classList.toggle('hidden', layers.length === 0);
+
+      if (layers.length === 0) {
+        list.innerHTML = '<p class="text-[11px] text-slate-500 text-center py-2">Chưa có ảnh chồng. Bấm "Thêm ảnh chồng lên" hoặc kéo thả / dán ảnh (Ctrl+V) vào khung ảnh.</p>';
+        return;
+      }
+
+      list.innerHTML = '';
+      // Display top-most layer first
+      for (let i = layers.length - 1; i >= 0; i--) {
+        const layer = layers[i];
+        const isSel = layer.id === overlayState.selectedId;
+        const row = document.createElement('div');
+        row.className = isSel
+          ? 'flex items-center gap-2 px-2 py-1.5 rounded-lg border border-amber-400 bg-amber-50/90 cursor-pointer transition'
+          : 'flex items-center gap-2 px-2 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 cursor-pointer transition';
+
+        const thumb = document.createElement('img');
+        thumb.src = layer.thumbUrl;
+        thumb.alt = '';
+        thumb.className = 'w-7 h-7 rounded object-cover border border-slate-200 shrink-0 bg-slate-900/10';
+
+        const info = document.createElement('div');
+        info.className = 'min-w-0 flex-1';
+        const title = document.createElement('div');
+        title.className = 'text-[11px] font-semibold text-slate-800 truncate';
+        title.textContent = layer.name;
+        const meta = document.createElement('div');
+        meta.className = 'text-[10px] text-slate-500 font-mono';
+        meta.textContent = `${Math.round(layer.w)}×${Math.round(layer.h)} · ${Math.round(layer.opacity * 100)}%`;
+        info.appendChild(title);
+        info.appendChild(meta);
+
+        const visBtn = document.createElement('button');
+        visBtn.type = 'button';
+        visBtn.title = layer.visible ? 'Ẩn lớp này' : 'Hiện lớp này';
+        visBtn.className = layer.visible
+          ? 'p-1 rounded text-slate-600 hover:bg-slate-200/70'
+          : 'p-1 rounded text-slate-300 hover:bg-slate-200/70';
+        visBtn.innerHTML = layer.visible
+          ? '<i data-lucide="eye" class="w-3.5 h-3.5"></i>'
+          : '<i data-lucide="eye-off" class="w-3.5 h-3.5"></i>';
+        visBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          layer.visible = !layer.visible;
+          renderOverlayLayerList();
+          renderOverlayCanvas();
+        });
+
+        row.addEventListener('click', () => {
+          overlayState.selectedId = layer.id;
+          renderOverlayLayerList();
+          updateOverlayInspectorUI();
+          renderOverlayCanvas();
+        });
+
+        row.appendChild(thumb);
+        row.appendChild(info);
+        row.appendChild(visBtn);
+        list.appendChild(row);
+      }
+      if (window.lucide) lucide.createIcons();
+    }
+
+    function updateOverlayInspectorUI() {
+      const box = document.getElementById('overlaySelectedControls');
+      const layer = getSelectedOverlayLayer();
+      const base = overlayState.baseCanvas;
+      if (!box) return;
+      if (!layer || !base) {
+        box.classList.add('hidden');
+        return;
+      }
+      box.classList.remove('hidden');
+
+      const nameEl = document.getElementById('overlaySelectedName');
+      if (nameEl) nameEl.textContent = layer.name;
+
+      const opSlider = document.getElementById('overlayOpacitySlider');
+      const opVal = document.getElementById('overlayOpacityVal');
+      const opPct = Math.round(layer.opacity * 100);
+      if (opSlider && document.activeElement !== opSlider) opSlider.value = String(opPct);
+      if (opVal) opVal.textContent = `${opPct}%`;
+
+      const scSlider = document.getElementById('overlayScaleSlider');
+      const scVal = document.getElementById('overlayScaleVal');
+      const baseRef = Math.max(1, Math.min(base.width, base.height));
+      const scPct = Math.max(5, Math.min(200, Math.round((Math.max(layer.w, layer.h) / baseRef) * 100)));
+      if (scSlider && document.activeElement !== scSlider) scSlider.value = String(scPct);
+      if (scVal) scVal.textContent = `${scPct}%`;
+
+      const rotSlider = document.getElementById('overlayRotationSlider');
+      const rotVal = document.getElementById('overlayRotationVal');
+      const deg = Math.round((layer.rotation * 180) / Math.PI);
+      if (rotSlider && document.activeElement !== rotSlider) rotSlider.value = String(deg);
+      if (rotVal) rotVal.textContent = `${deg}°`;
+
+      const blendSel = document.getElementById('overlayBlendSelect');
+      if (blendSel) blendSel.value = layer.blendMode || 'source-over';
+    }
+
+    function getOverlayCanvasPoint(e) {
+      const canvas = document.getElementById('overlayCanvas');
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: (e.clientX - rect.left) * (canvas.width / rect.width),
+        y: (e.clientY - rect.top) * (canvas.height / rect.height)
+      };
+    }
+
+    function worldToLayerLocal(pt, layer) {
+      const dx = pt.x - layer.x;
+      const dy = pt.y - layer.y;
+      const cos = Math.cos(-layer.rotation);
+      const sin = Math.sin(-layer.rotation);
+      return {
+        x: dx * cos - dy * sin,
+        y: dx * sin + dy * cos
+      };
+    }
+
+    function getOverlayUnitScale() {
+      const canvas = document.getElementById('overlayCanvas');
+      if (!canvas) return 1;
+      const rect = canvas.getBoundingClientRect();
+      return rect.width > 0 ? canvas.width / rect.width : 1;
+    }
+
+    function hitTestOverlay(pt) {
+      const scale = getOverlayUnitScale();
+      const hit = Math.max(13 * scale, 12);
+      const rotStem = Math.max(26 * scale, 22);
+
+      // First check handles on currently selected layer
+      const sel = getSelectedOverlayLayer();
+      if (sel && sel.visible) {
+        const lp = worldToLayerLocal(pt, sel);
+        const hw = sel.w / 2;
+        const hh = sel.h / 2;
+        if (Math.hypot(lp.x, lp.y - (-hh - rotStem)) <= hit * 1.15) return { mode: 'rotate', layer: sel };
+        if (Math.hypot(lp.x - (-hw), lp.y - (-hh)) <= hit) return { mode: 'nw', layer: sel };
+        if (Math.hypot(lp.x - hw, lp.y - (-hh)) <= hit) return { mode: 'ne', layer: sel };
+        if (Math.hypot(lp.x - (-hw), lp.y - hh) <= hit) return { mode: 'sw', layer: sel };
+        if (Math.hypot(lp.x - hw, lp.y - hh) <= hit) return { mode: 'se', layer: sel };
+      }
+
+      // Check bodies top-to-bottom
+      for (let i = overlayState.layers.length - 1; i >= 0; i--) {
+        const layer = overlayState.layers[i];
+        if (!layer.visible) continue;
+        const lp = worldToLayerLocal(pt, layer);
+        if (Math.abs(lp.x) <= layer.w / 2 && Math.abs(lp.y) <= layer.h / 2) {
+          return { mode: 'move', layer };
+        }
+      }
+      return { mode: 'none', layer: null };
+    }
+
+    function renderOverlayCompositeToContext(ctx, base, showHandles) {
+      ctx.clearRect(0, 0, base.width, base.height);
+      ctx.drawImage(base, 0, 0);
+
+      for (const layer of overlayState.layers) {
+        if (!layer.visible) continue;
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, Math.min(1, layer.opacity));
+        ctx.globalCompositeOperation = layer.blendMode || 'source-over';
+        ctx.translate(layer.x, layer.y);
+        if (layer.rotation) ctx.rotate(layer.rotation);
+        if (layer.flipH) ctx.scale(-1, 1);
+        ctx.drawImage(layer.img, -layer.w / 2, -layer.h / 2, layer.w, layer.h);
+        ctx.restore();
+      }
+
+      if (!showHandles) return;
+      const sel = getSelectedOverlayLayer();
+      if (!sel || !sel.visible) return;
+
+      const scale = getOverlayUnitScale();
+      const hw = sel.w / 2;
+      const hh = sel.h / 2;
+      const handleR = Math.max(6 * scale, 5);
+      const rotStem = Math.max(26 * scale, 22);
+
+      ctx.save();
+      ctx.translate(sel.x, sel.y);
+      if (sel.rotation) ctx.rotate(sel.rotation);
+
+      // Dashed outer halo + solid amber border
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.75)';
+      ctx.lineWidth = Math.max(3.2 * scale, 2.5);
+      ctx.strokeRect(-hw, -hh, sel.w, sel.h);
+
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = Math.max(1.8 * scale, 1.5);
+      ctx.strokeRect(-hw, -hh, sel.w, sel.h);
+
+      // Stem to rotation handle
+      ctx.beginPath();
+      ctx.moveTo(0, -hh);
+      ctx.lineTo(0, -hh - rotStem);
+      ctx.stroke();
+
+      // Rotation circular knob
+      ctx.beginPath();
+      ctx.arc(0, -hh - rotStem, handleR * 1.15, 0, Math.PI * 2);
+      ctx.fillStyle = '#f59e0b';
+      ctx.fill();
+      ctx.lineWidth = Math.max(1.8 * scale, 1.4);
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+
+      // 4 Corner resize handles
+      const corners = [[-hw, -hh], [hw, -hh], [-hw, hh], [hw, hh]];
+      for (const [cx, cy] of corners) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, handleR, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.lineWidth = Math.max(2 * scale, 1.6);
+        ctx.strokeStyle = '#f59e0b';
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function renderOverlayCanvas() {
+      const canvas = document.getElementById('overlayCanvas');
+      const base = overlayState.baseCanvas;
+      if (!canvas || !base) return;
+      if (canvas.width !== base.width || canvas.height !== base.height) {
+        canvas.width = base.width;
+        canvas.height = base.height;
+      }
+      const ctx = canvas.getContext('2d');
+      renderOverlayCompositeToContext(ctx, base, overlayState.previewMode === 'edit');
+    }
+
+    async function exportOverlayBlob(orig) {
+      const base = overlayState.baseCanvas;
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = base.width;
+      outCanvas.height = base.height;
+      renderOverlayCompositeToContext(outCanvas.getContext('2d'), base, false);
+
+      const lower = orig.filename.toLowerCase();
+      const isPng = lower.endsWith('.png');
+      const mime = isPng ? 'image/png' : 'image/jpeg';
+      const forceExt = isPng ? '.png' : '.jpg';
+
+      const rawBlob = await new Promise((resolve) => outCanvas.toBlob(resolve, mime, 0.95));
+      let outBytes = new Uint8Array(await rawBlob.arrayBuffer());
+
+      const keepExif = document.getElementById('overlayKeepExif')?.checked;
+      if (keepExif) {
+        const patch = {
+          lat: orig.lat,
+          lon: orig.lon,
+          altitude: orig.altitude,
+          datetime: orig.datetime,
+          cameraMake: orig.cameraMake,
+          cameraModel: orig.cameraModel
+        };
+        outBytes = isPng
+          ? writeExifToPngClient(outBytes, patch)
+          : writeExifToJpegClient(outBytes, patch);
+      }
+
+      const customName = (document.getElementById('overlayOutputName')?.value || '').trim();
+      const copyName = resolveCustomFilename(customName, orig.filename, 'overlay', forceExt);
+      const blob = new Blob([outBytes], { type: mime });
+      return { blob, outBytes, copyName, mime, keepExif, outCanvas, sw: base.width, sh: base.height };
+    }
+
+    async function handleSaveOverlayCopy() {
+      const orig = state.photos.find((item) => item.id === state.activeId);
+      if (!orig || !overlayState.baseCanvas) return;
+
+      const btn = document.getElementById('btnSaveOverlayCopy');
+      btn.disabled = true;
+      btn.classList.add('opacity-60');
+      try {
+        const { blob, copyName, mime, keepExif, sw, sh } = await exportOverlayBlob(orig);
+        triggerBlobDownload(blob, copyName);
+
+        const newId = `overlay-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const copyPhoto = {
+          id: newId,
+          filename: copyName,
+          path: `exif_map_overlay/${copyName}`,
+          sizeBytes: blob.size,
+          thumbUrl: URL.createObjectURL(blob),
+          lat: keepExif ? orig.lat : null,
+          lon: keepExif ? orig.lon : null,
+          altitude: keepExif ? orig.altitude : null,
+          datetime: keepExif ? orig.datetime : null,
+          cameraMake: keepExif ? orig.cameraMake : null,
+          cameraModel: keepExif ? orig.cameraModel : null,
+          focalLength: null,
+          fNumber: null,
+          iso: null,
+          ocrText: orig.ocrText ?? null,
+          ocrStatus: orig.ocrStatus || 'pending',
+          isSample: false,
+          fileRef: new File([blob], copyName, { type: mime })
+        };
+
+        state.photos.unshift(copyPhoto);
+        if (copyPhoto.lat !== null && copyPhoto.lon !== null) {
+          state.selectedIds.add(newId);
+        }
+        updateCameraFilterOptions();
+        renderAll(false);
+        openDetailModal(newId);
+        showToast(`Đã lưu & tải ảnh ghép ${copyName} (${sw}×${sh} px — giữ nguyên ảnh gốc).`);
+      } catch (_err) {
+        showToast('Không thể xuất ảnh ghép.');
+      } finally {
+        btn.disabled = false;
+        btn.classList.remove('opacity-60');
+      }
+    }
+
+    async function handleCopyOverlayImage() {
+      const orig = state.photos.find((item) => item.id === state.activeId);
+      if (!orig || !overlayState.baseCanvas) return;
+
+      const btn = document.getElementById('btnCopyOverlayImage');
+      btn.disabled = true;
+      btn.classList.add('opacity-60');
+      try {
+        const { outBytes, copyName, keepExif, outCanvas, sw, sh } = await exportOverlayBlob(orig);
+        try {
+          const res = await apiFetch(`/api/clipboard/copy-file?filename=${encodeURIComponent(copyName)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: outBytes
+          });
+          const data = await res.json();
+          if (res.ok && data.ok) {
+            const exifNote = keepExif ? ' (kèm EXIF)' : ' (đã xóa EXIF)';
+            showToast(`Đã copy ảnh ghép ${copyName} (${sw}×${sh})${exifNote} — nhấn Cmd+V / Ctrl+V để dán.`);
+            return;
+          }
+        } catch (_e) {}
+
+        if (navigator.clipboard && window.ClipboardItem) {
+          const pngBlob = await new Promise((resolve) => outCanvas.toBlob(resolve, 'image/png'));
+          await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+          showToast(`Đã copy ảnh ghép (${sw}×${sh} px) vào clipboard trình duyệt.`);
+        } else {
+          showToast('Không thể copy tự động; hãy bấm "Lưu & Tải ảnh ghép".');
+        }
+      } catch (_err) {
+        showToast('Không thể sao chép ảnh ghép.');
+      } finally {
+        btn.disabled = false;
+        btn.classList.remove('opacity-60');
+      }
+    }
+
+    function bindOverlayEvents() {
+      const canvas = document.getElementById('overlayCanvas');
+      const stageWrap = document.getElementById('detailStageWrap');
+      const fileInput = document.getElementById('overlayFileInput');
+
+      const btnAdd = document.getElementById('btnOverlayAddImage');
+      if (btnAdd && fileInput) {
+        btnAdd.addEventListener('click', () => fileInput.click());
+        fileInput.addEventListener('change', () => {
+          if (fileInput.files && fileInput.files.length > 0) {
+            addOverlayFiles(fileInput.files);
+            fileInput.value = '';
+          }
+        });
+      }
+
+      const btnPull = document.getElementById('btnOverlayPullFromCrop');
+      if (btnPull) {
+        btnPull.addEventListener('click', pullCropResultIntoOverlayBase);
+      }
+
+      const previewGroup = document.getElementById('overlayPreviewModeGroup');
+      if (previewGroup) {
+        previewGroup.addEventListener('click', (e) => {
+          const btn = e.target.closest('.overlay-preview-btn');
+          if (!btn) return;
+          setOverlayPreviewMode(btn.dataset.overlayPreview);
+        });
+      }
+
+      const btnClearAll = document.getElementById('btnOverlayClearAll');
+      if (btnClearAll) {
+        btnClearAll.addEventListener('click', () => {
+          overlayState.layers = [];
+          overlayState.selectedId = null;
+          renderOverlayLayerList();
+          updateOverlayInspectorUI();
+          renderOverlayCanvas();
+        });
+      }
+
+      const moveSelectedLayer = (dir) => {
+        const idx = overlayState.layers.findIndex((l) => l.id === overlayState.selectedId);
+        if (idx < 0) return;
+        const target = idx + dir;
+        if (target < 0 || target >= overlayState.layers.length) return;
+        const [item] = overlayState.layers.splice(idx, 1);
+        overlayState.layers.splice(target, 0, item);
+        renderOverlayLayerList();
+        renderOverlayCanvas();
+      };
+
+      document.getElementById('btnOverlayLayerUp')?.addEventListener('click', () => moveSelectedLayer(1));
+      document.getElementById('btnOverlayLayerDown')?.addEventListener('click', () => moveSelectedLayer(-1));
+      document.getElementById('btnOverlayLayerDup')?.addEventListener('click', () => {
+        const sel = getSelectedOverlayLayer();
+        if (!sel) return;
+        const copy = {
+          ...sel,
+          id: `ovl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: `${sel.name} (bản sao)`,
+          x: sel.x + 24,
+          y: sel.y + 24
+        };
+        overlayState.layers.push(copy);
+        overlayState.selectedId = copy.id;
+        renderOverlayLayerList();
+        updateOverlayInspectorUI();
+        renderOverlayCanvas();
+      });
+      document.getElementById('btnOverlayLayerDelete')?.addEventListener('click', () => {
+        const idx = overlayState.layers.findIndex((l) => l.id === overlayState.selectedId);
+        if (idx < 0) return;
+        overlayState.layers.splice(idx, 1);
+        overlayState.selectedId = overlayState.layers.length > 0 ? overlayState.layers[overlayState.layers.length - 1].id : null;
+        renderOverlayLayerList();
+        updateOverlayInspectorUI();
+        renderOverlayCanvas();
+      });
+
+      document.getElementById('overlayOpacitySlider')?.addEventListener('input', (e) => {
+        const sel = getSelectedOverlayLayer();
+        if (!sel) return;
+        const val = Number(e.target.value) || 100;
+        sel.opacity = Math.max(0.05, Math.min(1, val / 100));
+        const lbl = document.getElementById('overlayOpacityVal');
+        if (lbl) lbl.textContent = `${val}%`;
+        renderOverlayLayerList();
+        renderOverlayCanvas();
+      });
+
+      document.getElementById('overlayScaleSlider')?.addEventListener('input', (e) => {
+        const sel = getSelectedOverlayLayer();
+        const base = overlayState.baseCanvas;
+        if (!sel || !base) return;
+        const pct = Math.max(5, Math.min(200, Number(e.target.value) || 45));
+        const baseRef = Math.min(base.width, base.height);
+        const targetMax = (baseRef * pct) / 100;
+        const aspect = sel.naturalW / Math.max(1, sel.naturalH);
+        if (aspect >= 1) {
+          sel.w = targetMax;
+          sel.h = targetMax / aspect;
+        } else {
+          sel.h = targetMax;
+          sel.w = targetMax * aspect;
+        }
+        const lbl = document.getElementById('overlayScaleVal');
+        if (lbl) lbl.textContent = `${pct}%`;
+        renderOverlayLayerList();
+        renderOverlayCanvas();
+      });
+
+      document.getElementById('overlayRotationSlider')?.addEventListener('input', (e) => {
+        const sel = getSelectedOverlayLayer();
+        if (!sel) return;
+        const deg = Number(e.target.value) || 0;
+        sel.rotation = (deg * Math.PI) / 180;
+        const lbl = document.getElementById('overlayRotationVal');
+        if (lbl) lbl.textContent = `${deg}°`;
+        renderOverlayCanvas();
+      });
+
+      document.getElementById('overlayRotationVal')?.addEventListener('click', () => {
+        const sel = getSelectedOverlayLayer();
+        if (!sel) return;
+        sel.rotation = 0;
+        updateOverlayInspectorUI();
+        renderOverlayCanvas();
+      });
+
+      document.getElementById('overlayBlendSelect')?.addEventListener('change', (e) => {
+        const sel = getSelectedOverlayLayer();
+        if (!sel) return;
+        sel.blendMode = e.target.value || 'source-over';
+        renderOverlayCanvas();
+      });
+
+      document.getElementById('btnOverlayFlipH')?.addEventListener('click', () => {
+        const sel = getSelectedOverlayLayer();
+        if (!sel) return;
+        sel.flipH = !sel.flipH;
+        renderOverlayCanvas();
+      });
+
+      document.getElementById('btnOverlayCenter')?.addEventListener('click', () => {
+        const sel = getSelectedOverlayLayer();
+        const base = overlayState.baseCanvas;
+        if (!sel || !base) return;
+        sel.x = base.width / 2;
+        sel.y = base.height / 2;
+        renderOverlayCanvas();
+      });
+
+      document.getElementById('btnOverlayFitCover')?.addEventListener('click', () => {
+        const sel = getSelectedOverlayLayer();
+        const base = overlayState.baseCanvas;
+        if (!sel || !base) return;
+        const fit = Math.min(base.width / sel.naturalW, base.height / sel.naturalH);
+        sel.w = sel.naturalW * fit;
+        sel.h = sel.naturalH * fit;
+        sel.x = base.width / 2;
+        sel.y = base.height / 2;
+        sel.rotation = 0;
+        updateOverlayInspectorUI();
+        renderOverlayLayerList();
+        renderOverlayCanvas();
+      });
+
+      // Canvas direct pointer manipulation
+      canvas.addEventListener('pointerdown', (e) => {
+        if (!overlayState.baseCanvas || overlayState.previewMode !== 'edit') return;
+        e.preventDefault();
+        const pt = getOverlayCanvasPoint(e);
+        const hit = hitTestOverlay(pt);
+        if (!hit.layer) {
+          overlayState.selectedId = null;
+          renderOverlayLayerList();
+          updateOverlayInspectorUI();
+          renderOverlayCanvas();
+          return;
+        }
+        overlayState.selectedId = hit.layer.id;
+        canvas.setPointerCapture(e.pointerId);
+        overlayState.dragState = {
+          mode: hit.mode,
+          layerId: hit.layer.id,
+          startPt: pt,
+          startLayer: { ...hit.layer }
+        };
+        renderOverlayLayerList();
+        updateOverlayInspectorUI();
+        renderOverlayCanvas();
+      });
+
+      canvas.addEventListener('pointermove', (e) => {
+        if (!overlayState.baseCanvas || overlayState.previewMode !== 'edit') return;
+        const pt = getOverlayCanvasPoint(e);
+        if (!overlayState.dragState) {
+          const hit = hitTestOverlay(pt);
+          if (hit.mode === 'rotate') canvas.style.cursor = 'grab';
+          else if (hit.mode === 'nw' || hit.mode === 'se') canvas.style.cursor = 'nwse-resize';
+          else if (hit.mode === 'ne' || hit.mode === 'sw') canvas.style.cursor = 'nesw-resize';
+          else if (hit.mode === 'move') canvas.style.cursor = 'move';
+          else canvas.style.cursor = 'default';
+          return;
+        }
+
+        const ds = overlayState.dragState;
+        const layer = overlayState.layers.find((l) => l.id === ds.layerId);
+        if (!layer) return;
+
+        if (ds.mode === 'move') {
+          layer.x = ds.startLayer.x + (pt.x - ds.startPt.x);
+          layer.y = ds.startLayer.y + (pt.y - ds.startPt.y);
+        } else if (ds.mode === 'rotate') {
+          let rad = Math.atan2(pt.y - layer.y, pt.x - layer.x) + Math.PI / 2;
+          if (rad > Math.PI) rad -= Math.PI * 2;
+          if (rad < -Math.PI) rad += Math.PI * 2;
+          if (e.shiftKey) {
+            const snap = Math.PI / 12; // 15° snap
+            rad = Math.round(rad / snap) * snap;
+          } else if (Math.abs(rad) < (2.5 * Math.PI) / 180) {
+            rad = 0;
+          }
+          layer.rotation = rad;
+        } else if (ds.mode === 'nw' || ds.mode === 'ne' || ds.mode === 'sw' || ds.mode === 'se') {
+          const lp = worldToLayerLocal(pt, ds.startLayer);
+          const minDim = 24;
+          if (e.shiftKey) {
+            layer.w = Math.max(minDim, Math.abs(lp.x) * 2);
+            layer.h = Math.max(minDim, Math.abs(lp.y) * 2);
+          } else {
+            const startDist = Math.max(10, Math.hypot(ds.startLayer.w / 2, ds.startLayer.h / 2));
+            const curDist = Math.max(12, Math.hypot(lp.x, lp.y));
+            const factor = curDist / startDist;
+            layer.w = Math.max(minDim, ds.startLayer.w * factor);
+            layer.h = Math.max(minDim, ds.startLayer.h * factor);
+          }
+        }
+
+        updateOverlayInspectorUI();
+        renderOverlayCanvas();
+      });
+
+      const endOverlayDrag = () => {
+        if (overlayState.dragState) {
+          overlayState.dragState = null;
+          renderOverlayLayerList();
+        }
+      };
+      canvas.addEventListener('pointerup', endOverlayDrag);
+      canvas.addEventListener('pointercancel', endOverlayDrag);
+
+      // Drag & drop image files onto the stage when Overlay tab is active
+      if (stageWrap) {
+        const isOverlayActive = () => {
+          const pane = document.getElementById('detailOverlayPane');
+          const modal = document.getElementById('detailModal');
+          return modal && !modal.classList.contains('hidden') && pane && !pane.classList.contains('hidden');
+        };
+        stageWrap.addEventListener('dragover', (e) => {
+          if (!isOverlayActive()) return;
+          e.preventDefault();
+          stageWrap.classList.add('overlay-drop-active');
+        });
+        stageWrap.addEventListener('dragleave', () => {
+          stageWrap.classList.remove('overlay-drop-active');
+        });
+        stageWrap.addEventListener('drop', (e) => {
+          stageWrap.classList.remove('overlay-drop-active');
+          if (!isOverlayActive()) return;
+          e.preventDefault();
+          if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+            addOverlayFiles(e.dataTransfer.files);
+          }
+        });
+      }
+
+      // Paste image from clipboard & keyboard nudge/delete when Overlay tab is active
+      window.addEventListener('paste', (e) => {
+        const pane = document.getElementById('detailOverlayPane');
+        const modal = document.getElementById('detailModal');
+        if (!modal || modal.classList.contains('hidden') || !pane || pane.classList.contains('hidden')) return;
+        const items = e.clipboardData && e.clipboardData.items ? Array.from(e.clipboardData.items) : [];
+        const imgFiles = items
+          .filter((it) => it.type && it.type.startsWith('image/'))
+          .map((it) => it.getAsFile())
+          .filter(Boolean);
+        if (imgFiles.length > 0) {
+          e.preventDefault();
+          addOverlayFiles(imgFiles);
+        }
+      });
+
+      window.addEventListener('keydown', (e) => {
+        const pane = document.getElementById('detailOverlayPane');
+        const modal = document.getElementById('detailModal');
+        if (!modal || modal.classList.contains('hidden') || !pane || pane.classList.contains('hidden')) return;
+        const tag = (e.target && e.target.tagName) || '';
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        const sel = getSelectedOverlayLayer();
+        if (!sel) return;
+        if (e.key === 'Delete' || e.key === 'Backspace') {
+          e.preventDefault();
+          const idx = overlayState.layers.findIndex((l) => l.id === sel.id);
+          if (idx >= 0) {
+            overlayState.layers.splice(idx, 1);
+            overlayState.selectedId = overlayState.layers.length ? overlayState.layers[overlayState.layers.length - 1].id : null;
+            renderOverlayLayerList();
+            updateOverlayInspectorUI();
+            renderOverlayCanvas();
+          }
+        } else if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+          e.preventDefault();
+          const step = e.shiftKey ? 15 : 2;
+          if (e.key === 'ArrowUp') sel.y -= step;
+          if (e.key === 'ArrowDown') sel.y += step;
+          if (e.key === 'ArrowLeft') sel.x -= step;
+          if (e.key === 'ArrowRight') sel.x += step;
+          renderOverlayCanvas();
+        }
+      });
+
+      document.getElementById('btnSaveOverlayCopy')?.addEventListener('click', handleSaveOverlayCopy);
+      document.getElementById('btnCopyOverlayImage')?.addEventListener('click', handleCopyOverlayImage);
     }
 
     function resetMosaicState() {
